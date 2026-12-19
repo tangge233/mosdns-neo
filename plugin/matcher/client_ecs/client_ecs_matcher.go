@@ -71,12 +71,24 @@ func ecsAddress(ecs *dns.EDNS0_SUBNET) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	addr = addr.Unmap()
+	bits := 32
 	if ecs.Family == 1 {
 		if !addr.Is4() {
 			return netip.Addr{}, false
 		}
-	} else if !addr.Is6() {
+	} else {
+		if !addr.Is6() {
+			return netip.Addr{}, false
+		}
+		bits = 128
+	}
+	mask := int(ecs.SourceNetmask)
+	if mask <= 0 || mask > bits {
 		return netip.Addr{}, false
 	}
-	return addr, true
+	p := netip.PrefixFrom(addr, mask)
+	if !p.IsValid() {
+		return netip.Addr{}, false
+	}
+	return p.Masked().Addr(), true
 }

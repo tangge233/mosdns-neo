@@ -42,6 +42,12 @@ func newIpSetPlugin(args *Args) (*ipSetPlugin, error) {
 	if args.Mask6 == 0 {
 		args.Mask6 = 32
 	}
+	if args.Mask4 < 0 || args.Mask4 > 32 {
+		return nil, fmt.Errorf("invalid ipv4 mask %d", args.Mask4)
+	}
+	if args.Mask6 < 0 || args.Mask6 > 128 {
+		return nil, fmt.Errorf("invalid ipv6 mask %d", args.Mask6)
+	}
 
 	nl, err := ipset.Init()
 	if err != nil {

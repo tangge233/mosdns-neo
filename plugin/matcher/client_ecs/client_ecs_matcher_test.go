@@ -115,6 +115,28 @@ func TestMatchClientECS(t *testing.T) {
 	})
 }
 
+func TestClientECSMasksAddressToSourceNetmask(t *testing.T) {
+	ctx := newClientTestCtx(&dns.EDNS0_SUBNET{
+		Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 16,
+		Address: net.ParseIP("192.0.2.123").To16(),
+	}, nil)
+
+	specific, err := QuickSetup(testBQ(), "192.0.2.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := specific.Match(context.Background(), ctx); err != nil || got {
+		t.Fatalf("/24 matcher = %v, %v; want false, nil", got, err)
+	}
+	prefix, err := QuickSetup(testBQ(), "192.0.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := prefix.Match(context.Background(), ctx); err != nil || !got {
+		t.Fatalf("/16 matcher = %v, %v; want true, nil", got, err)
+	}
+}
+
 func TestClientECSRoutingReplacesECS(t *testing.T) {
 	telecom, err := ecs_handler.NewHandler(ecs_handler.Args{Preset: "203.0.113.10", Override: true})
 	if err != nil {

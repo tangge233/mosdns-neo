@@ -50,6 +50,9 @@ type SetArgs struct {
 // e.g. "inet,my_table,my_set,ipv4_addr,24 inet,my_table,my_set,ipv6_addr,48"
 func QuickSetup(_ sequence.BQ, s string) (any, error) {
 	fs := strings.Fields(s)
+	if len(fs) == 0 {
+		return nil, fmt.Errorf("at least one set definition is required")
+	}
 	if len(fs) > 2 {
 		return nil, fmt.Errorf("expect no more than 2 fields, got %d", len(fs))
 	}
@@ -77,7 +80,7 @@ func QuickSetup(_ sequence.BQ, s string) (any, error) {
 		case "ipv6_addr":
 			args.IPv6 = sa
 		default:
-			return nil, fmt.Errorf("invalid ip type, %s", ss[0])
+			return nil, fmt.Errorf("invalid ip type, %s", ss[3])
 		}
 	}
 	return newNftSetPlugin(args)

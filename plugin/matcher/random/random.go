@@ -17,18 +17,18 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-package env
+package random
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
+	"strconv"
+
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
-	"math/rand"
-	"strconv"
-	"sync"
-	"time"
 )
 
 const PluginType = "random"
@@ -45,14 +45,14 @@ func QuickSetup(_ sequence.BQ, s string) (sequence.Matcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid probability, %w", err)
 	}
+	if math.IsNaN(p) || p < 0 || p > 1 {
+		return nil, fmt.Errorf("invalid probability %v, must be in [0, 1]", p)
+	}
 	return Random(p), nil
 }
 
 type random struct {
 	prob float64
-
-	m sync.Mutex
-	r *rand.Rand
 }
 
 func (r *random) Match(_ context.Context, _ *query_context.Context) (bool, error) {
@@ -60,12 +60,10 @@ func (r *random) Match(_ context.Context, _ *query_context.Context) (bool, error
 }
 
 func (r *random) RandBool() bool {
-	r.m.Lock()
-	defer r.m.Unlock()
-	return r.r.Float64() < r.prob
+	return rand.Float64() < r.prob
 }
 
 // Random returns a sequence.Matcher that returns true with a probability of prob.
 func Random(prob float64) sequence.Matcher {
-	return &random{prob: prob, r: rand.New(rand.NewSource(time.Now().UnixNano()))}
+	return &random{prob: prob}
 }

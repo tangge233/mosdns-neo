@@ -64,6 +64,9 @@ func (ss *serverService) Start(s service.Service) error {
 }
 
 func (ss *serverService) Stop(_ service.Service) error {
+	if ss.m == nil {
+		return nil
+	}
 	ss.m.Logger().Info("service is shutting down")
 	ss.m.GetSafeClose().SendCloseSignal(nil)
 	return ss.m.GetSafeClose().WaitClosed()
@@ -143,7 +146,7 @@ func newSvcStartCmd() *cobra.Command {
 			time.Sleep(time.Second)
 			s, err := svc.Status()
 			if err != nil {
-				mlog.S().Warn("cannot get service status, %w", err)
+				mlog.S().Warnf("cannot get service status, %v", err)
 			} else {
 				switch s {
 				case service.StatusRunning:

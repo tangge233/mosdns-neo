@@ -21,6 +21,7 @@ package sleep
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -86,6 +87,9 @@ func QuickSetup(_ sequence.BQ, s string) (any, error) {
 	n, err := strconv.Atoi(s)
 	if err != nil {
 		return nil, err
+	}
+	if n < 0 {
+		return nil, fmt.Errorf("invalid duration %d", n)
 	}
 	return &sleep{d: time.Duration(n) * time.Millisecond}, nil
 }

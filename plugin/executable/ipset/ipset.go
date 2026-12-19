@@ -45,6 +45,9 @@ var _ sequence.Executable = (*ipSetPlugin)(nil)
 // e.g. "my_set,inet,24 my_set6,inet6,48"
 func QuickSetup(_ sequence.BQ, s string) (any, error) {
 	fs := strings.Fields(s)
+	if len(fs) == 0 {
+		return nil, fmt.Errorf("at least one set definition is required")
+	}
 	if len(fs) > 2 {
 		return nil, fmt.Errorf("expect no more than 2 fields, got %d", len(fs))
 	}
@@ -53,7 +56,7 @@ func QuickSetup(_ sequence.BQ, s string) (any, error) {
 	for _, argsStr := range fs {
 		ss := strings.Split(argsStr, ",")
 		if len(ss) != 3 {
-			return nil, fmt.Errorf("invalid args, expect 5 fields, got %d", len(ss))
+			return nil, fmt.Errorf("invalid args, expect 3 fields, got %d", len(ss))
 		}
 
 		m, err := strconv.Atoi(ss[2])
@@ -68,7 +71,7 @@ func QuickSetup(_ sequence.BQ, s string) (any, error) {
 			args.Mask6 = m
 			args.SetName6 = ss[0]
 		default:
-			return nil, fmt.Errorf("invalid set family, %s", ss[0])
+			return nil, fmt.Errorf("invalid set family, %s", ss[1])
 		}
 	}
 	return newIpSetPlugin(args)

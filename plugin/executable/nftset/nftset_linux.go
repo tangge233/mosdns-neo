@@ -54,8 +54,12 @@ func newNftSetPlugin(args *Args) (*nftSetPlugin, error) {
 	}
 
 	newHandler := func(sa SetArgs) (*nftset_utils.NftSetHandler, error) {
-		if !(len(sa.Table) > 0 && len(sa.TableFamily) > 0 && len(sa.Set) > 0) {
+		empty := len(sa.Table) == 0 && len(sa.TableFamily) == 0 && len(sa.Set) == 0
+		if empty {
 			return nil, nil
+		}
+		if len(sa.Table) == 0 || len(sa.TableFamily) == 0 || len(sa.Set) == 0 {
+			return nil, fmt.Errorf("incomplete nftset config: table_family, table_name and set_name must all be set")
 		}
 		f, ok := parseTableFamily(sa.TableFamily)
 		if !ok {

@@ -50,11 +50,14 @@ func QuickSetup(_ sequence.BQ, s string) (any, error) {
 
 // NewBlackHole creates a new BlackHole with given ips.
 func NewBlackHole(ips []string) (*BlackHole, error) {
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("at least one ip address is required")
+	}
 	b := &BlackHole{}
 	for _, s := range ips {
 		addr, err := netip.ParseAddr(s)
 		if err != nil {
-			return nil, fmt.Errorf("invalid ipv4 addr %s, %w", s, err)
+			return nil, fmt.Errorf("invalid ip addr %s, %w", s, err)
 		}
 		if addr.Is4() {
 			b.ipv4 = append(b.ipv4, addr)
@@ -77,7 +80,7 @@ func (b *BlackHole) Exec(_ context.Context, qCtx *query_context.Context) error {
 // Response returns a response with given ips if query has corresponding qtypes.
 // Otherwise, it returns nil.
 func (b *BlackHole) Response(q *dns.Msg) *dns.Msg {
-	if len(q.Question) != 1 {
+	if len(q.Question) != 1 || q.Question[0].Qclass != dns.ClassINET {
 		return nil
 	}
 

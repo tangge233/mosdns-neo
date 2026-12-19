@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/miekg/dns"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
 )
@@ -41,11 +42,22 @@ type forwarder struct {
 }
 
 func (f *forwarder) Exec(ctx context.Context, qCtx *query_context.Context, next sequence.ChainWalker) error {
+	hasCode := func(opt *dns.OPT, code uint16) bool {
+		if opt == nil {
+			return false
+		}
+		for _, o := range opt.Option {
+			if o.Option() == code {
+				return true
+			}
+		}
+		return false
+	}
 	qOpt := qCtx.QOpt()
 	clientOpt := qCtx.ClientOpt()
 	if clientOpt != nil {
 		for _, o := range clientOpt.Option {
-			if _, ok := f.forwardTypCodes[uint32(o.Option())]; ok {
+			if _, ok := f.forwardTypCodes[uint32(o.Option())]; ok && !hasCode(qOpt, o.Option()) {
 				qOpt.Option = append(qOpt.Option, o)
 			}
 		}
@@ -60,7 +72,7 @@ func (f *forwarder) Exec(ctx context.Context, qCtx *query_context.Context, next 
 	respOpt := qCtx.RespOpt()
 	if upstreamOpt != nil && respOpt != nil {
 		for _, o := range upstreamOpt.Option {
-			if _, ok := f.forwardTypCodes[uint32(o.Option())]; ok {
+			if _, ok := f.forwardTypCodes[uint32(o.Option())]; ok && !hasCode(respOpt, o.Option()) {
 				respOpt.Option = append(respOpt.Option, o)
 			}
 		}
