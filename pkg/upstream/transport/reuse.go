@@ -111,8 +111,9 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]
 		}
 
 		resp, err := c.exchange(ctx, queryPayload)
+		pool.ReleaseBuf(queryPayload)
 		if err != nil {
-			if !isNewConn && retry <= maxRetry {
+			if !isNewConn && retry < maxRetry && ctx.Err() == nil {
 				retry++
 				continue // retry if c is a reused connection.
 			}
@@ -218,14 +219,21 @@ func (t *ReuseConnTransport) getIdleConn() (*reusableConn, error) {
 // It always returns a nil error.
 func (t *ReuseConnTransport) Close() error {
 	t.m.Lock()
-	defer t.m.Unlock()
 	if t.closed {
+		t.m.Unlock()
 		return nil
 	}
 	t.closed = true
+	conns := make([]*reusableConn, 0, len(t.conns))
 	for c := range t.conns {
 		delete(t.conns, c)
 		delete(t.idleConns, c)
+		conns = append(conns, c)
+	}
+	t.m.Unlock()
+	// Close outside t.m: a concurrent closeWithErr holds closeOnce.Do and
+	// needs t.m to unregister itself, which would otherwise deadlock.
+	for _, c := range conns {
 		c.closeWithErrByTransport(ErrClosedTransport)
 	}
 	t.ctxCancel(ErrClosedTransport)

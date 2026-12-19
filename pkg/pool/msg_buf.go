@@ -34,8 +34,19 @@ const packBufferSize = 8191
 // PackBuffer packs the dns msg m to wire format.
 // Callers should release the buf by calling ReleaseBuf after they have done
 // with the wire []byte.
+func packBufSize(m *dns.Msg) int {
+	size := m.Len()
+	if size < packBufferSize {
+		size = packBufferSize
+	}
+	if size > dns.MaxMsgSize {
+		size = dns.MaxMsgSize
+	}
+	return size
+}
+
 func PackBuffer(m *dns.Msg) (*[]byte, error) {
-	packBuf := GetBuf(packBufferSize)
+	packBuf := GetBuf(packBufSize(m))
 	defer ReleaseBuf(packBuf)
 	wire, err := m.PackBuffer(*packBuf)
 	if err != nil {
@@ -50,7 +61,7 @@ func PackBuffer(m *dns.Msg) (*[]byte, error) {
 // PackBuffer packs the dns msg m to wire format, with to bytes length header.
 // Callers should release the buf by calling ReleaseBuf.
 func PackTCPBuffer(m *dns.Msg) (*[]byte, error) {
-	packBuf := GetBuf(packBufferSize)
+	packBuf := GetBuf(packBufSize(m) + 2)
 	defer ReleaseBuf(packBuf)
 	wire, err := m.PackBuffer((*packBuf)[2:])
 	if err != nil {

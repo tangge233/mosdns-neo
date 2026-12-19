@@ -103,19 +103,25 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, erro
 		err error
 	}
 
-	resChan := make(chan res, 1)
+	resChan := make(chan res)
 	go func() {
 		// We overwrite the ctx with a fixed timeout context here.
 		// Because the http package may close the underlay connection
 		// if the context is done before the query is completed. This
 		// reduces the connection reuse efficiency.
-		ctx, cancel := context.WithTimeout(context.Background(), defaultDoHTimeout)
+		exchangeCtx, cancel := context.WithTimeout(context.Background(), defaultDoHTimeout)
 		defer cancel()
-		r, err := u.exchange(ctx, utils.BytesToStringUnsafe(queryBuf))
+		r, err := u.exchange(exchangeCtx, utils.BytesToStringUnsafe(queryBuf))
 		if err != nil {
 			u.logger.Check(zap.WarnLevel, "exchange failed").Write(zap.Error(err))
 		}
-		resChan <- res{r: r, err: err}
+		select {
+		case resChan <- res{r: r, err: err}:
+		case <-ctx.Done():
+			if r != nil {
+				pool.ReleaseBuf(r)
+			}
+		}
 	}()
 
 	select {

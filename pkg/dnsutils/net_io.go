@@ -154,7 +154,7 @@ func ReadMsgFromUDP(c io.Reader, bufSize int) (*dns.Msg, int, error) {
 func unpackMsgWithDetailedErr(b []byte) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	if err := m.Unpack(b); err != nil {
-		return nil, fmt.Errorf("failed to unpack msg [%x], %w", b, err)
+		return nil, fmt.Errorf("failed to unpack msg: %w", err)
 	}
 	return m, nil
 }

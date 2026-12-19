@@ -54,9 +54,10 @@ func copyMsg(m []byte) *[]byte {
 // It uses a 4kb rx buffer and ignores any payload that is too small for a dns msg.
 // If no error, the length of payload always >= 12 bytes.
 func readMsgUdp(r io.Reader) (*[]byte, error) {
-	// TODO: Make this configurable?
-	// 4kb should be enough.
-	payload := pool.GetBuf(4095)
+	// Use the DNS maximum message size so a valid large UDP response
+	// (for example one carrying EDNS padding or DNSSEC records) is not
+	// silently truncated by a fixed 4 KiB buffer.
+	payload := pool.GetBuf(dns.MaxMsgSize)
 
 readAgain:
 	n, err := r.Read(*payload)

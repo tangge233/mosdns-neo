@@ -302,12 +302,6 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 		}
 	}
 
-	closeIfFuncErr := func(c io.Closer) {
-		if err != nil {
-			c.Close()
-		}
-	}
-
 	switch addrURL.Scheme {
 	case "", "udp":
 		const defaultPort = 53
@@ -413,7 +407,6 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			if err != nil {
 				return nil, err
 			}
-			conn = wrapConn(conn, opt.EventObserver)
 			tlsConn := tls.Client(conn, tlsConfig)
 			if err := tlsConn.HandshakeContext(ctx); err != nil {
 				tlsConn.Close()
@@ -472,9 +465,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			quicConfig := newDefaultClientQuicConfig()
 			quicConfig.MaxIdleTimeout = idleConnTimeout
 
-			defer closeIfFuncErr(quicTransport)
-			addonCloser = quicTransport
-			t = &http3.Transport{
+			h3Transport := &http3.Transport{
 				TLSClientConfig: opt.TLSConfig,
 				QUICConfig:      quicConfig,
 				Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
@@ -486,6 +477,8 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 				},
 				MaxResponseHeaderBytes: 4 * 1024,
 			}
+			t = h3Transport
+			addonCloser = &multiCloser{closers: []io.Closer{h3Transport, quicTransport, conn}}
 		} else {
 			tcpDialer, err := newTcpDialer(false, defaultPort)
 			if err != nil {
@@ -497,8 +490,10 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			t1 := &http.Transport{
 				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) { // overwrite server addr
 					c, err := tcpDialer(ctx)
-					c = wrapConn(c, opt.EventObserver)
-					return c, err
+					if err != nil {
+						return nil, err
+					}
+					return wrapConn(c, opt.EventObserver), nil
 				},
 				TLSClientConfig:        opt.TLSConfig,
 				TLSHandshakeTimeout:    tlsHandshakeTimeout,
@@ -516,10 +511,17 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 				// MaxIdleConnsPerHost: 2,
 			}
 			t = t1
+			addonCloser = closerFunc(func() error {
+				t1.CloseIdleConnections()
+				return nil
+			})
 		}
 
 		u, err := doh.NewUpstream(addrURL.String(), t, opt.Logger)
 		if err != nil {
+			if addonCloser != nil {
+				_ = addonCloser.Close()
+			}
 			return nil, fmt.Errorf("failed to create doh upstream, %w", err)
 		}
 
@@ -551,9 +553,13 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			return nil, fmt.Errorf("failed to init udp addr bootstrap, %w", err)
 		}
 
-		srk, _, err := utils.InitQUICSrkFromIfaceMac()
+		srk, err := utils.InitQUICStatelessResetKey()
 		if err != nil {
 			opt.Logger.Warn("failed to init quic stateless reset key, it will be disabled", zap.Error(err))
+		}
+		var statelessResetKey *quic.StatelessResetKey
+		if srk != nil {
+			statelessResetKey = (*quic.StatelessResetKey)(srk)
 		}
 
 		lc := net.ListenConfig{Control: getSocketControlFunc(socketOpts{so_mark: opt.SoMark, bind_to_device: opt.BindToDevice})}
@@ -564,7 +570,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 
 		t := &quic.Transport{
 			Conn:              uc,
-			StatelessResetKey: (*quic.StatelessResetKey)(srk),
+			StatelessResetKey: statelessResetKey,
 		}
 
 		dialDnsConn := func(ctx context.Context) (transport.DnsConn, error) {
@@ -589,12 +595,16 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			return transport.NewQuicDnsConn(c), nil
 		}
 
-		return transport.NewPipelineTransport(transport.PipelineOpts{
+		pipeline := transport.NewPipelineTransport(transport.PipelineOpts{
 			DialContext: dialDnsConn,
 			// Quic rfc recommendation is 100. Some implications use 65535.
 			MaxConcurrentQueryWhileDialing: 90,
 			Logger:                         opt.Logger,
-		}), nil
+		})
+		return &pipelineWithClosers{
+			pipeline: pipeline,
+			closers:  []io.Closer{t, uc},
+		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported protocol [%s]", addrURL.Scheme)
 	}
@@ -621,6 +631,56 @@ func (u *udpWithFallback) Close() error {
 	u.u.Close()
 	u.t.Close()
 	return nil
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error {
+	return f()
+}
+
+type multiCloser struct {
+	closers []io.Closer
+}
+
+func (m *multiCloser) Close() error {
+	var firstErr error
+	for _, c := range m.closers {
+		if c == nil {
+			continue
+		}
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+type pipelineWithClosers struct {
+	pipeline *transport.PipelineTransport
+	closers  []io.Closer
+}
+
+func (u *pipelineWithClosers) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
+	return u.pipeline.ExchangeContext(ctx, m)
+}
+
+func (u *pipelineWithClosers) Close() error {
+	var firstErr error
+	if u.pipeline != nil {
+		if err := u.pipeline.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, c := range u.closers {
+		if c == nil {
+			continue
+		}
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 type dohWithClose struct {

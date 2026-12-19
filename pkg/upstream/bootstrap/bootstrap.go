@@ -120,6 +120,7 @@ type Bootstrap struct {
 	readyNotify chan struct{}
 	m           sync.Mutex
 	nextUpdate  time.Time
+	addrExpire  time.Time
 	ready       bool
 	addrStr     string
 }
@@ -135,7 +136,11 @@ func (sp *Bootstrap) GetAddrPortStr(ctx context.Context) (string, error) {
 
 	sp.m.Lock()
 	addr := sp.addrStr
+	expire := sp.addrExpire
 	sp.m.Unlock()
+	if addr == "" || (!expire.IsZero() && time.Now().After(expire)) {
+		return "", fmt.Errorf("bootstrap address expired")
+	}
 	return addr, nil
 }
 
@@ -192,8 +197,14 @@ func (sp *Bootstrap) updateAddr(ctx context.Context) (netip.Addr, uint32, error)
 	}
 
 	addrPort := netip.AddrPortFrom(addr, sp.port).String()
+	validity := time.Second * time.Duration(ttl)
+	if validity < minimumUpdateInterval {
+		validity = minimumUpdateInterval
+	}
 	sp.m.Lock()
 	sp.addrStr = addrPort
+	// Keep a refresh grace window before rejecting the cached address.
+	sp.addrExpire = time.Now().Add(validity + minimumUpdateInterval)
 	if !sp.ready {
 		sp.ready = true
 		close(sp.readyNotify)
