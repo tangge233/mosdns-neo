@@ -21,6 +21,7 @@ package transport
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -54,7 +55,6 @@ type TraditionalDnsConn struct {
 
 	queueMu       sync.RWMutex
 	reservedQuery int
-	nextQid       uint16
 	queue         map[uint32]chan *[]byte // uint32 has fast path
 
 	// waitingResp indicates connection is waiting a reply from the peer.
@@ -240,23 +240,38 @@ func (dc *TraditionalDnsConn) queueLen() int {
 	return len(dc.queue) + dc.reservedQuery
 }
 
+func randomQID() uint16 {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return binary.BigEndian.Uint16(b[:])
+	}
+	return uint16(time.Now().UnixNano())
+}
+
 // addQueueC assigns a qid and add it to the queue.
 // It returns a nil c if queue has too many queries.
 // Caller must call deleteQueueC to release the qid in queue.
 func (dc *TraditionalDnsConn) addQueueC() (qid uint16, c chan *[]byte) {
 	c = make(chan *[]byte)
 	dc.queueMu.Lock()
-	for i := 0; i < 100; i++ {
-		qid = dc.nextQid
-		dc.nextQid++
+	defer dc.queueMu.Unlock()
+	for i := 0; i < 128; i++ {
+		qid = randomQID()
 		if _, dup := dc.queue[uint32(qid)]; dup {
 			continue
 		}
 		dc.queue[uint32(qid)] = c
-		dc.queueMu.Unlock()
 		return qid, c
 	}
-	dc.queueMu.Unlock()
+	// Extremely unlikely fallback if random probing keeps colliding.
+	for i := 0; i < 65536; i++ {
+		qid++
+		if _, dup := dc.queue[uint32(qid)]; dup {
+			continue
+		}
+		dc.queue[uint32(qid)] = c
+		return qid, c
+	}
 
 	// Too many queries in queue. Can't assign qid.
 	return 0, nil

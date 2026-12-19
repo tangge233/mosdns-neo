@@ -212,6 +212,21 @@ func Test_dnsConn_exchange(t *testing.T) {
 
 // TODO: 测试 maxconcurrentquery。
 
+func Test_addQueueC_RandomQID(t *testing.T) {
+	dc := &TraditionalDnsConn{queue: make(map[uint32]chan *[]byte)}
+	seen := make(map[uint16]struct{})
+	for i := 0; i < 64; i++ {
+		qid, c := dc.addQueueC()
+		if c == nil {
+			t.Fatal("failed to reserve a queue channel")
+		}
+		if _, dup := seen[qid]; dup {
+			t.Fatalf("duplicate qid %d", qid)
+		}
+		seen[qid] = struct{}{}
+	}
+}
+
 func Test_dnsConn_exchange_race(t *testing.T) {
 	r := require.New(t)
 	wg := new(sync.WaitGroup)
