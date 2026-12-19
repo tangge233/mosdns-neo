@@ -5,8 +5,15 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  build-release:
+  build-packages:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -23,15 +30,153 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Build
+      - name: Build release packages
         run: python ./release.py
         env:
+          VERSION: ${{ github.ref_name }}
           CGO_ENABLED: "0"
 
-      - name: Publish
-        uses: softprops/action-gh-release@v2
+      - name: Upload release assets
+        uses: actions/upload-artifact@v7
         with:
-          files: "./release/mosdns-neo*.zip"
-          prerelease: true
+          name: release-assets
+          path: release/*.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  build-image:
+    needs: build-packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mosdns-neo" >> "$GITHUB_ENV"
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm/v7,linux/arm64,linux/ppc64le
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+          build-args: VERSION=${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Smoke test image version
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          output="$(docker run --rm "${IMAGE}:${TAG}" version)"
+          echo "$output"
+          test "$output" = "$TAG"
+
+      - name: Inspect image manifest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: docker buildx imagetools inspect "${IMAGE}:${TAG}"
+
+  release:
+    needs: [build-packages, build-image]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download release assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: release
+
+      - name: Generate release notes
+        uses: orhun/git-cliff-action@v4
+        env:
+          OUTPUT: release-notes.md
+        with:
+          version: v2.14.2
+          config: cliff.toml
+          args: --current --offline --tag ${{ github.ref_name }} --strip header
+
+      - name: Upload draft release assets
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          draft: true
+          prerelease: true
+          files: release/mosdns-neo*.zip
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          body_path: release-notes.md
+
+      - name: Publish immutable release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          draft: false
+          prerelease: true
+          body_path: release-notes.md
+
+      - name: Verify immutable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")"
+          immutable="$(jq -r '.immutable // false' <<<"$release_json")"
+          asset_count="$(jq -r '.assets | length' <<<"$release_json")"
+          echo "immutable=${immutable}, assets=${asset_count}"
+          if [ "$immutable" != "true" ]; then
+            echo "::error::Release ${TAG} is not immutable. Enable release immutability in repository settings." >&2
+            exit 1
+          fi
+          if [ "$asset_count" -ne 12 ]; then
+            echo "::error::Release ${TAG} has ${asset_count} assets, expected 12." >&2
+            exit 1
+          fi
+
+  promote-image:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mosdns-neo" >> "$GITHUB_ENV"
+
+      - name: Promote image to latest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}:${TAG}"

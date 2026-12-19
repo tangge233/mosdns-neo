@@ -55,17 +55,21 @@ def go_build():
     if args.i:
         envs = [envs[args.i]]
 
-    VERSION = 'dev/unknown'
-    try:
-        VERSION = subprocess.check_output('git describe --tags --long --always', shell=True).decode().rstrip()
-    except subprocess.CalledProcessError as e:
-        logger.error(f'get git tag failed: {e.args}')
+    VERSION = os.environ.get('VERSION')
+    if not VERSION:
+        try:
+            VERSION = subprocess.check_output(
+                ['git', 'describe', '--tags', '--long', '--always'],
+                text=True,
+            ).strip()
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            logger.error(f'get git tag failed: {e}')
+            VERSION = 'dev/unknown'
 
-    try:
-        subprocess.check_call('go run ../ config gen config.yaml', shell=True, env=os.environ)
-    except Exception:
-        logger.exception('failed to generate config template')
-        raise
+    subprocess.check_call(
+        ['go', 'run', '..', 'config', 'gen', 'config.yaml'],
+        env=os.environ,
+    )
 
     for env in envs:
         os_env = os.environ.copy()  # new env
@@ -80,29 +84,40 @@ def go_build():
         bin_filename = PROJECT_NAME + suffix
 
         logger.info(f'building {zip_filename}')
-        try:
-            subprocess.check_call(
-                f'go build -ldflags "-s -w -X main.version={VERSION}" -trimpath -o {bin_filename} ../', shell=True,
-                env=os_env)
+        subprocess.check_call(
+            [
+                'go',
+                'build',
+                '-ldflags',
+                f'-s -w -X main.version={VERSION}',
+                '-trimpath',
+                '-o',
+                bin_filename,
+                '../',
+            ],
+            env=os_env,
+        )
 
-            if args.upx:
-                try:
-                    subprocess.check_call(f'upx -9 -q {bin_filename}', shell=True, stderr=subprocess.DEVNULL,
-                                          stdout=subprocess.DEVNULL)
-                except subprocess.CalledProcessError as e:
-                    logger.error(f'upx failed: {e.args}')
+        if args.upx:
+            try:
+                subprocess.check_call(
+                    ['upx', '-9', '-q', bin_filename],
+                    stderr=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                )
+            except (subprocess.CalledProcessError, FileNotFoundError) as e:
+                logger.error(f'upx failed: {e}')
 
-            with zipfile.ZipFile(zip_filename, mode='w', compression=zipfile.ZIP_DEFLATED,
-                                 compresslevel=5) as zf:
-                zf.write(bin_filename)
-                zf.write('../README.md', 'README.md')
-                zf.write('./config.yaml', 'config.yaml')
-                zf.write('../LICENSE', 'LICENSE')
-
-        except subprocess.CalledProcessError as e:
-            logger.error(f'build {zip_filename} failed: {e.args}')
-        except Exception:
-            logger.exception('unknown err')
+        with zipfile.ZipFile(
+            zip_filename,
+            mode='w',
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=5,
+        ) as zf:
+            zf.write(bin_filename)
+            zf.write('../README.md', 'README.md')
+            zf.write('./config.yaml', 'config.yaml')
+            zf.write('../LICENSE', 'LICENSE')
 
 
 if __name__ == '__main__':
