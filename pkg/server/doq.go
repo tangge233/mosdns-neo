@@ -33,18 +33,33 @@ import (
 )
 
 const (
-	defaultQuicIdleTimeout = time.Second * 30
-	streamReadTimeout      = time.Second * 2
-	quicFirstReadTimeout   = time.Second * 2
+	defaultQuicIdleTimeout      = time.Second * 30
+	streamReadTimeout           = time.Second * 2
+	quicFirstReadTimeout        = time.Second * 2
+	defaultMaxDoQStreams        = 512
+	defaultMaxDoQStreamsPerConn = 64
+	doqExcessiveLoadErrorCode   = quic.StreamErrorCode(0x4)
 )
 
 type DoQServerOpts struct {
-	Logger      *zap.Logger
-	IdleTimeout time.Duration
+	Logger                      *zap.Logger
+	IdleTimeout                 time.Duration
+	MaxConcurrentStreams        int
+	MaxConcurrentStreamsPerConn int
 }
 
 // ServeDoQ starts a server at l. It returns if l had an Accept() error.
 // It always returns a non-nil error.
+// setDoQResponseIDZero clears the DNS message ID in a TCP-framed DoQ payload
+// (2-byte length prefix followed by the DNS header).
+func setDoQResponseIDZero(payload *[]byte) {
+	if payload == nil || len(*payload) < 2+dnsutils.DnsHeaderLen {
+		return
+	}
+	(*payload)[2] = 0
+	(*payload)[3] = 0
+}
+
 func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 	logger := opts.Logger
 	if logger == nil {
@@ -54,6 +69,17 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 	if idleTimeout <= 0 {
 		idleTimeout = defaultQuicIdleTimeout
 	}
+	maxStreams := opts.MaxConcurrentStreams
+	if maxStreams <= 0 {
+		maxStreams = defaultMaxDoQStreams
+	}
+	maxStreamsPerConn := opts.MaxConcurrentStreamsPerConn
+	if maxStreamsPerConn <= 0 {
+		maxStreamsPerConn = defaultMaxDoQStreamsPerConn
+	}
+	// Bound the number of in-flight stream handlers. Each stalled stream can
+	// otherwise hold a goroutine and read buffer until its deadline expires.
+	streamSem := make(chan struct{}, maxStreams)
 
 	listenerCtx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(errListenerCtxCanceled)
@@ -74,6 +100,7 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 			if ok {
 				clientAddr = ta.AddrPort().Addr()
 			}
+			connStreamSem := make(chan struct{}, maxStreamsPerConn)
 
 			firstRead := true
 			for {
@@ -91,10 +118,33 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 					return
 				}
 
+				// Reserve a handler slot before spawning. Reject excess streams
+				// immediately with DOQ_EXCESSIVE_LOAD instead of letting them
+				// accumulate unbounded goroutines and buffers.
+				select {
+				case connStreamSem <- struct{}{}:
+				default:
+					stream.CancelRead(doqExcessiveLoadErrorCode)
+					stream.CancelWrite(doqExcessiveLoadErrorCode)
+					stream.Close()
+					continue
+				}
+				select {
+				case streamSem <- struct{}{}:
+				default:
+					<-connStreamSem
+					stream.CancelRead(doqExcessiveLoadErrorCode)
+					stream.CancelWrite(doqExcessiveLoadErrorCode)
+					stream.Close()
+					continue
+				}
+
 				// Handle stream.
 				// For doq, one stream, one query.
-				go func() {
+				go func(stream *quic.Stream) {
 					defer func() {
+						<-connStreamSem
+						<-streamSem
 						stream.Close()
 						stream.CancelRead(0) // TODO: Needs a proper error code.
 					}()
@@ -104,6 +154,8 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 					if err != nil {
 						return
 					}
+					// RFC 9250 4.2.1: DoQ queries and responses carry message ID 0.
+					req.Id = 0
 					queryMeta := QueryMeta{
 						ClientAddr: clientAddr,
 						ServerName: normalizeServerName(c.ConnectionState().TLS.ServerName),
@@ -113,10 +165,13 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 					if resp == nil {
 						return
 					}
+					// Enforce RFC 9250's zero message ID defensively even if a
+					// downstream plugin copied a response with a non-zero ID.
+					setDoQResponseIDZero(resp)
 					if _, err := stream.Write(*resp); err != nil {
 						logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
 					}
-				}()
+				}(stream)
 			}
 		}()
 	}
