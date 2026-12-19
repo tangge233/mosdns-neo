@@ -1,0 +1,85 @@
+# forward — 上游转发
+
+```yaml
+- tag: forward_main
+  type: forward
+  args:
+    algorithm: weighted        # random(默认) | serial | parallel | weighted；省略时 concurrent>0 则为 parallel，否则 random
+    concurrent: 3              # 仅 parallel 有效；parallel 且省略时默认 3
+    # 以下为全局默认值，可被单个 upstream 覆盖
+    socks5: "127.0.0.1:1080"
+    so_mark: 255
+    bind_to_device: eth0
+    bootstrap: 223.5.5.5
+    bootstrap_exec: my_bootstrap_seq
+    bootstrap_version: 4       # 0/4 使用 A，6 使用 AAAA
+    upstreams:
+      - tag: ali
+        addr: udp://223.5.5.5
+      - tag: cloudflare
+        addr: https://1.1.1.1/dns-query
+        dial_addr: 1.1.1.1
+        idle_timeout: 30
+        qps: 50
+        burst: 100
+        enable_pipeline: false
+        enable_http3: false
+        insecure_skip_verify: false
+        bootstrap: 223.5.5.5
+```
+
+**上游地址 `addr` 格式**：`[protocol://]host[:port][/path]`，省略协议时为 `udp`。
+
+| 协议 | 默认端口 | 说明 |
+| --- | --- | --- |
+| `udp://` | 53 | UDP 查询；响应被截断（TC）时自动回退到 TCP。地址必须是 IP。 |
+| `tcp://` | 53 | TCP DNS（支持连接复用；`enable_pipeline` 或 `tcp+pipeline://` 开启流水线）。 |
+| `tls://` | 853 | DoT（`enable_pipeline` 或 `tls+pipeline://` 开启流水线）。 |
+| `https://` | 443 | DoH（HTTP/1.1 + HTTP/2；`enable_http3` 或 `h3://` 使用 HTTP/3）。 |
+| `quic://` 或 `doq://` | 853 | DoQ。 |
+
+**上游通用参数**：
+
+| 参数 | 说明 |
+| --- | --- |
+| `tag` | 上游标签，用于快速选择（`$forward_tag <tag...>`）、日志和指标。 |
+| `addr` | 必填，上游地址。 |
+| `dial_addr` | 实际拨号地址（可覆盖域名解析）；不改变 TLS SNI / HTTP Host。 |
+| `idle_timeout` | 长连接空闲超时（秒）。TCP/DoT 默认 10s，DoH/DoH3/DoQ 默认 30s。 |
+| `qps` | 该上游令牌桶限速（每秒查询数），0 表示不限速。 |
+| `burst` | 令牌桶突发容量；`qps > 0` 且 `burst = 0` 时自动设为 1。 |
+| `socks5` | SOCKS5 代理地址（UDP、DoH3、DoQ 不支持）。 |
+| `so_mark` / `bind_to_device` | Linux 套接字选项 `SO_MARK` / `SO_BINDTODEVICE`。 |
+| `bootstrap` | 用于解析上游域名的明文 DNS 服务器地址（`IP[:port]`，默认端口 53）。`system` 表示清空并使用系统解析。 |
+| `bootstrap_exec` | 使用一个可执行插件（通常为 sequence）作为 bootstrap 解析器；与 `bootstrap` 互斥。 |
+| `bootstrap_version` | `0`/`4`：解析 A；`6`：解析 AAAA。 |
+| `enable_pipeline` | TCP/DoT 查询流水线（RFC 7766）；无回退，需确认上游支持。 |
+| `enable_http3` | DoH 使用 HTTP/3；无回退。 |
+| `insecure_skip_verify` | DoT/DoH/DoQ 跳过 TLS 证书校验。 |
+| `max_conns` | 已废弃，无效果。 |
+
+Bootstrap 说明：当上游 host 是域名时生效；解析结果按 TTL 更新（最短刷新间隔 5 分钟，失败 2 秒后重试，TTL 上限 3600 秒）。DoH/DoQ 的 SNI/Host 仍使用 `addr` 中的域名。
+
+**算法行为**：
+
+| `algorithm` | 行为 |
+| --- | --- |
+| `random`（默认） | 随机打乱上游顺序后按顺序串行尝试，直到获得可用响应。 |
+| `serial` | 按配置顺序串行尝试。 |
+| `parallel` | 打乱后同时最多发起 `concurrent` 个请求，采用第一个返回的可用响应（NOERROR 或 NXDOMAIN）。 |
+| `weighted` | 按每个上游的内存 EWMA 延迟与连续失败次数计算权重随机选择，失败后继续尝试其他上游。 |
+
+- `concurrent` 只能与 `parallel` 一起使用；其他算法指定 `concurrent > 0` 会启动失败。
+- 可用响应定义为 `Rcode == NOERROR` 或 `NXDOMAIN`；其他 rcode 视为失败并尝试下一个上游，若所有上游都未返回可用响应，则返回最后一个收到的响应；全部网络失败时返回错误（入口表现为 SERVFAIL）。
+- 每次查询整体受 5 秒超时约束；所有上游都被限速时会在截止时间内等待令牌，超时则失败。
+- 上游响应会校验事务 ID、QR、opcode、question 等，非法响应按失败处理并记录日志。
+
+**快速配置**：
+
+```yaml
+exec: forward 223.5.5.5 https://1.1.1.1/dns-query   # 匿名 forward，仅 addr
+exec: "$forward_main ali cloudflare"                 # 选用已有 forward 的指定上游
+exec: "$forward_main"                                # 使用全部上游
+```
+
+**指标**（仅 `tag` 非空的上游注册）：`mosdns_neo_forward_query_total`、`mosdns_neo_forward_err_total`、`mosdns_neo_forward_thread`、`mosdns_neo_forward_response_latency_millisecond`、`mosdns_neo_forward_conn_opened_total`、`mosdns_neo_forward_conn_closed_total`，标签 `tag`（forward 插件 tag）与 `upstream`（上游 tag）。
