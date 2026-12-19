@@ -24,6 +24,7 @@ package nftset_utils
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"sync"
 	"time"
@@ -121,7 +122,7 @@ func (h *NftSetHandler) AddElems(es ...netip.Prefix) error {
 		if set.Interval {
 			start := e.Masked().Addr()
 			elems = append(elems, nftables.SetElement{Key: start.AsSlice(), IntervalEnd: false})
-			
+
 			end := netipx.PrefixLastIP(e).Next() // may be invalid if end is overflowed
 			if end.IsValid() {
 				elems = append(elems, nftables.SetElement{Key: end.AsSlice(), IntervalEnd: true})
@@ -135,7 +136,41 @@ func (h *NftSetHandler) AddElems(es ...netip.Prefix) error {
 	if err != nil {
 		return err
 	}
-	return h.lastingConn.Flush()
+	err = h.lastingConn.Flush()
+	if err != nil && !isOnlyErrExist(err) {
+		return err
+	}
+	return nil
+}
+
+// isOnlyErrExist reports whether err is, or contains only, file-exists errors.
+// Adding an element that already exists in a shared nftset is expected and
+// must not turn a successful DNS response into SERVFAIL.
+func isOnlyErrExist(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		errs := e.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if sub != nil && !isOnlyErrExist(sub) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		inner := e.Unwrap()
+		if inner == nil {
+			return errors.Is(err, fs.ErrExist)
+		}
+		return isOnlyErrExist(inner)
+	default:
+		return errors.Is(err, fs.ErrExist)
+	}
 }
 
 func (h *NftSetHandler) Close() error {

@@ -22,11 +22,16 @@
 package nftset_utils
 
 import (
-	"github.com/google/nftables"
+	"errors"
+	"fmt"
+	"io/fs"
 	"net/netip"
 	"os"
 	"sync"
+	"syscall"
 	"testing"
+
+	"github.com/google/nftables"
 )
 
 func skipCI(t *testing.T) {
@@ -49,6 +54,26 @@ func prepareSet(t testing.TB, tableName, setName string, interval bool) {
 	}
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIsOnlyErrExist(t *testing.T) {
+	wrappedExist := fmt.Errorf("conn.Receive: %w", errors.Join(
+		fmt.Errorf("netlink receive: %w", syscall.EEXIST),
+		fmt.Errorf("netlink receive: %w", fs.ErrExist),
+	))
+	if !isOnlyErrExist(wrappedExist) {
+		t.Fatal("expected pure ErrExist batch to be ignored")
+	}
+	mixed := fmt.Errorf("conn.Receive: %w", errors.Join(
+		fmt.Errorf("netlink receive: %w", syscall.EEXIST),
+		fmt.Errorf("netlink receive: %w", syscall.EPERM),
+	))
+	if isOnlyErrExist(mixed) {
+		t.Fatal("mixed error batch must not be ignored")
+	}
+	if isOnlyErrExist(nil) || isOnlyErrExist(errors.New("other")) {
+		t.Fatal("nil/other errors must not be ignored")
 	}
 }
 
