@@ -105,7 +105,7 @@ func TestExecBootstrapResolver(t *testing.T) {
 func TestForwardBootstrapExecConfig(t *testing.T) {
 	plugins := make(map[string]any)
 	m := coremain.NewTestMosdnsNeoWithPlugins(plugins)
-	seq, err := sequence.NewSequence(coremain.NewBP("test", m), []sequence.RuleArgs{{Exec: "accept"}})
+	seq, err := sequence.NewSequence(coremain.NewBP("test", m), []sequence.RuleArgs{{Exec: []string{"accept"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

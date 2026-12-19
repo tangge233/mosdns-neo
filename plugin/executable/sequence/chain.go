@@ -30,6 +30,11 @@ import (
 type ChainNode struct {
 	Matches []Matcher // Can be empty, indicates this node has no match specified.
 
+	// Skip is the number of subsequent nodes in the same rule's exec list.
+	// Only the first node of a rule carries Matches; when conditions do not
+	// match, these nodes are skipped as well.
+	Skip int
+
 	// At least one of E or RE must not nil.
 	// In case both are set. E is preferred.
 	E  Executable
@@ -62,8 +67,8 @@ checkMatchesLoop:
 				return err
 			}
 			if !ok {
-				// Skip this node if condition was not matched.
-				p++
+				// Skip this node and the rest of its rule's exec list.
+				p += 1 + n.Skip
 				continue checkMatchesLoop
 			}
 		}
@@ -99,18 +104,25 @@ checkMatchesLoop:
 func (s *Sequence) buildChain(bq BQ, rs []RuleConfig) error {
 	c := make([]*ChainNode, 0, len(rs))
 	for ri, r := range rs {
-		n, err := s.newNode(bq, r, ri)
+		nodes, err := s.newNodes(bq, r, ri)
 		if err != nil {
 			return fmt.Errorf("failed to init rule #%d, %w", ri, err)
 		}
-		c = append(c, n)
+		c = append(c, nodes...)
 	}
 	s.chain = c
 	return nil
 }
 
-func (s *Sequence) newNode(bq BQ, r RuleConfig, ri int) (*ChainNode, error) {
-	n := new(ChainNode)
+func (s *Sequence) newNodes(bq BQ, r RuleConfig, ri int) ([]*ChainNode, error) {
+	if len(r.Execs) == 0 {
+		return nil, errors.New("failed to init exec, missing args")
+	}
+
+	nodes := make([]*ChainNode, 0, len(r.Execs))
+	for range r.Execs {
+		nodes = append(nodes, new(ChainNode))
+	}
 
 	// init matches
 	for mi, mc := range r.Matches {
@@ -118,17 +130,20 @@ func (s *Sequence) newNode(bq BQ, r RuleConfig, ri int) (*ChainNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to init matcher #%d, %w", mi, err)
 		}
-		n.Matches = append(n.Matches, m)
+		nodes[0].Matches = append(nodes[0].Matches, m)
 	}
 
 	// init exec
-	e, re, err := s.newExec(bq, r, ri)
-	if err != nil {
-		return nil, fmt.Errorf("failed to init exec, %w", err)
+	for ei, ec := range r.Execs {
+		e, re, err := s.newExec(bq, ec, ri, ei)
+		if err != nil {
+			return nil, fmt.Errorf("failed to init exec, %w", err)
+		}
+		nodes[ei].E = e
+		nodes[ei].RE = re
 	}
-	n.E = e
-	n.RE = re
-	return n, nil
+	nodes[0].Skip = len(nodes) - 1
+	return nodes, nil
 }
 
 func (s *Sequence) newMatcher(bq BQ, mc MatchConfig, ri, mi int) (Matcher, error) {
@@ -168,7 +183,7 @@ func (s *Sequence) newMatcher(bq BQ, mc MatchConfig, ri, mi int) (Matcher, error
 	return m, nil
 }
 
-func (s *Sequence) newExec(bq BQ, rc RuleConfig, ri int) (Executable, RecursiveExecutable, error) {
+func (s *Sequence) newExec(bq BQ, rc ExecConfig, ri, ei int) (Executable, RecursiveExecutable, error) {
 	var exec any
 	switch {
 	case len(rc.Tag) > 0:
@@ -191,7 +206,7 @@ func (s *Sequence) newExec(bq BQ, rc RuleConfig, ri int) (Executable, RecursiveE
 		if f == nil {
 			return nil, nil, fmt.Errorf("invalid executable type %s", rc.Type)
 		}
-		v, err := f(NewBQ(bq.M(), bq.L().Named(fmt.Sprintf("r%d", ri))), rc.Args)
+		v, err := f(NewBQ(bq.M(), bq.L().Named(fmt.Sprintf("r%d.e%d", ri, ei))), rc.Args)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to init executable, %w", err)
 		}

@@ -22,6 +22,8 @@ package sequence
 import (
 	"reflect"
 	"testing"
+
+	"github.com/tangge233/mosdns-neo/pkg/utils"
 )
 
 func Test_parseExec(t *testing.T) {
@@ -47,6 +49,58 @@ func Test_parseExec(t *testing.T) {
 			}
 			if gotArgs != tt.wantArgs {
 				t.Errorf("parseExec() gotArgs = %v, want %v", gotArgs, tt.wantArgs)
+			}
+		})
+	}
+}
+
+func TestParseArgsExecList(t *testing.T) {
+	got := parseArgs(RuleArgs{Exec: []string{"$t1 a 1", " typ  a 1 "}})
+	want := []ExecConfig{
+		{Tag: "t1", Args: "a 1"},
+		{Type: "typ", Args: "a 1"},
+	}
+	if !reflect.DeepEqual(got.Execs, want) {
+		t.Errorf("parseArgs() Execs = %+v, want %+v", got.Execs, want)
+	}
+}
+
+func TestRuleArgsExecDecode(t *testing.T) {
+	tests := []struct {
+		name  string
+		input map[string]any
+		want  []string
+	}{
+		{
+			name:  "scalar string",
+			input: map[string]any{"exec": "$forward up1 up2"},
+			want:  []string{"$forward up1 up2"},
+		},
+		{
+			name:  "string list",
+			input: map[string]any{"exec": []any{"prefer_ipv4", "$something"}},
+			want:  []string{"prefer_ipv4", "$something"},
+		},
+		{
+			name:  "missing",
+			input: map[string]any{},
+			want:  nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got RuleArgs
+			if err := utils.WeakDecode(tt.input, &got); err != nil {
+				t.Fatal(err)
+			}
+			if tt.want == nil {
+				if len(got.Exec) != 0 {
+					t.Errorf("Exec = %v, want empty", got.Exec)
+				}
+				return
+			}
+			if !reflect.DeepEqual(got.Exec, tt.want) {
+				t.Errorf("Exec = %v, want %v", got.Exec, tt.want)
 			}
 		})
 	}

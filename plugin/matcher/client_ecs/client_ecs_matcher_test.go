@@ -152,10 +152,10 @@ func TestClientECSRoutingReplacesECS(t *testing.T) {
 	}
 	m := coremain.NewTestMosdnsNeoWithPlugins(plugins)
 	seq, err := sequence.NewSequence(sequence.NewBQ(m, zap.NewNop()), []sequence.RuleArgs{
-		{Matches: []string{"client_ecs 10.1.1.0/24"}, Exec: "$ecs_telecom"},
-		{Matches: []string{"client_ecs 10.1.1.0/24"}, Exec: "return"},
-		{Matches: []string{"client_ecs 10.2.0.0/24"}, Exec: "$ecs_mobile"},
-		{Matches: []string{"client_ecs 10.2.0.0/24"}, Exec: "return"},
+		{Matches: []string{"client_ecs 10.1.1.0/24"}, Exec: []string{"$ecs_telecom"}},
+		{Matches: []string{"client_ecs 10.1.1.0/24"}, Exec: []string{"return"}},
+		{Matches: []string{"client_ecs 10.2.0.0/24"}, Exec: []string{"$ecs_mobile"}},
+		{Matches: []string{"client_ecs 10.2.0.0/24"}, Exec: []string{"return"}},
 	})
 	if err != nil {
 		t.Fatal(err)
