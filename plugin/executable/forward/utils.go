@@ -21,16 +21,21 @@ package fastforward
 
 import (
 	"context"
+	"math"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/upstream"
+	"golang.org/x/time/rate"
 )
 
 type upstreamWrapper struct {
 	u               upstream.Upstream
 	cfg             UpstreamConfig
+	limiter         *rate.Limiter // nil = unlimited
+	stats           *upstreamStats
 	queryTotal      prometheus.Counter
 	errTotal        prometheus.Counter
 	thread          prometheus.Gauge
@@ -54,7 +59,8 @@ func (uw *upstreamWrapper) OnEvent(typ upstream.Event) {
 func newWrapper(cfg UpstreamConfig, pluginTag string) *upstreamWrapper {
 	lb := map[string]string{"upstream": cfg.Tag, "tag": pluginTag}
 	return &upstreamWrapper{
-		cfg: cfg,
+		cfg:   cfg,
+		stats: new(upstreamStats),
 		queryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "query_total",
 			Help:        "The total number of queries processed by this upstream",
@@ -139,4 +145,43 @@ func copyPayload(b *[]byte) *[]byte {
 	bc := pool.GetBuf(len(*b))
 	copy(*bc, *b)
 	return bc
+}
+
+// upstreamStats 保存单个 upstream 的内存延迟统计，进程重启后重置。
+type upstreamStats struct {
+	mu             sync.Mutex
+	latencyEWMA    time.Duration // 0 = 尚无成功样本
+	successSamples uint64
+	failStreak     uint32
+}
+
+func (s *upstreamStats) recordSuccess(sample time.Duration) {
+	if sample < time.Nanosecond {
+		sample = time.Nanosecond
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.successSamples == 0 {
+		s.latencyEWMA = sample
+	} else {
+		s.latencyEWMA = (sample + 4*s.latencyEWMA) / 5
+	}
+	s.successSamples++
+	s.failStreak = 0
+}
+
+func (s *upstreamStats) recordFailure() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failStreak++
+}
+
+func (s *upstreamStats) weight() float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.latencyEWMA <= 0 {
+		return 0
+	}
+	base := 1 / math.Max(s.latencyEWMA.Seconds(), 0.001)
+	return base / float64(1+s.failStreak)
 }

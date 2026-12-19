@@ -53,6 +53,9 @@ var (
 	errInvalidResp  = errors.New("invalid bootstrap response")
 )
 
+// Resolver resolves fqdn for the given DNS query type.
+type Resolver func(ctx context.Context, fqdn string, qt uint16) (netip.Addr, uint32, error)
+
 func New(
 	host string,
 	port uint16,
@@ -78,10 +81,37 @@ func New(
 	return sp, nil
 }
 
+// NewWithResolver creates a Bootstrap that resolves the upstream server
+// address through resolver instead of querying a bootstrap DNS server directly.
+func NewWithResolver(
+	host string,
+	port uint16,
+	bootstrapVer int, // 0,4,6; 0 means 4
+	resolver Resolver,
+	logger *zap.Logger, // not nil
+) (*Bootstrap, error) {
+	if resolver == nil {
+		return nil, errors.New("resolver is nil")
+	}
+	qt, ok := bootstrapVer2Qt(bootstrapVer)
+	if !ok {
+		return nil, fmt.Errorf("invalid bootstrap version %d", bootstrapVer)
+	}
+	sp := new(Bootstrap)
+	sp.fqdn = dns.Fqdn(host)
+	sp.port = port
+	sp.qt = qt
+	sp.resolver = resolver
+	sp.logger = logger
+	sp.readyNotify = make(chan struct{})
+	return sp, nil
+}
+
 type Bootstrap struct {
 	fqdn      string
 	port      uint16
 	bootstrap *net.UDPAddr
+	resolver  Resolver
 	qt        uint16      // dns.TypeA or dns.TypeAAAA
 	logger    *zap.Logger // not nil
 
@@ -156,7 +186,7 @@ func (sp *Bootstrap) tryUpdate() {
 }
 
 func (sp *Bootstrap) updateAddr(ctx context.Context) (netip.Addr, uint32, error) {
-	addr, ttl, err := sp.resolve(ctx, sp.qt)
+	addr, ttl, err := sp.resolveWith(ctx, sp.qt)
 	if err != nil {
 		return netip.Addr{}, 0, err
 	}
@@ -170,6 +200,30 @@ func (sp *Bootstrap) updateAddr(ctx context.Context) (netip.Addr, uint32, error)
 	}
 	sp.m.Unlock()
 	return addr, ttl, nil
+}
+
+func (sp *Bootstrap) resolveWith(ctx context.Context, qt uint16) (netip.Addr, uint32, error) {
+	if sp.resolver == nil {
+		return sp.resolve(ctx, qt)
+	}
+	addr, ttl, err := sp.resolver(ctx, sp.fqdn, qt)
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	if !addr.IsValid() {
+		return netip.Addr{}, 0, fmt.Errorf("%w: resolver returned invalid address", errInvalidResp)
+	}
+	switch qt {
+	case dns.TypeA:
+		if !addr.Is4() {
+			return netip.Addr{}, 0, fmt.Errorf("%w: resolver returned non-IPv4 address %s", errInvalidResp, addr)
+		}
+	case dns.TypeAAAA:
+		if !addr.Is6() || addr.Is4In6() {
+			return netip.Addr{}, 0, fmt.Errorf("%w: resolver returned non-IPv6 address %s", errInvalidResp, addr)
+		}
+	}
+	return addr, clampBootstrapTTL(ttl), nil
 }
 
 func (sp *Bootstrap) resolve(ctx context.Context, qt uint16) (netip.Addr, uint32, error) {
@@ -260,6 +314,12 @@ func (sp *Bootstrap) resolve(ctx context.Context, qt uint16) (netip.Addr, uint32
 }
 
 func (sp *Bootstrap) validateResp(q *dns.Msg, qt uint16, resp *dns.Msg) (netip.Addr, uint32, error) {
+	return ValidateResponse(sp.fqdn, qt, q, resp)
+}
+
+// ValidateResponse validates resp against query q for fqdn and qt and returns
+// the resolved address and clamped TTL.
+func ValidateResponse(fqdn string, qt uint16, q, resp *dns.Msg) (netip.Addr, uint32, error) {
 	if resp == nil {
 		return netip.Addr{}, 0, fmt.Errorf("%w: nil message", errInvalidResp)
 	}
@@ -290,7 +350,7 @@ func (sp *Bootstrap) validateResp(q *dns.Msg, qt uint16, resp *dns.Msg) (netip.A
 	// Follow a CNAME chain in the answer section. Only records owned by the
 	// queried name or by a CNAME target reachable from it are trusted.
 	allowed := map[string]struct{}{
-		strings.ToLower(dns.Fqdn(sp.fqdn)): {},
+		strings.ToLower(dns.Fqdn(fqdn)): {},
 	}
 	for changed := true; changed; {
 		changed = false

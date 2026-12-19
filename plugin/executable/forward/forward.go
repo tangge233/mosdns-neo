@@ -24,7 +24,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math"
 	"strings"
 	"time"
 
@@ -35,9 +35,11 @@ import (
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/pkg/upstream"
+	"github.com/tangge233/mosdns-neo/pkg/upstream/bootstrap"
 	"github.com/tangge233/mosdns-neo/pkg/utils"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 )
 
 const PluginType = "forward"
@@ -48,27 +50,36 @@ func init() {
 }
 
 const (
-	maxConcurrentQueries = 3
-	queryTimeout         = time.Second * 5
+	AlgorithmRandom   = "random"
+	AlgorithmSerial   = "serial"
+	AlgorithmParallel = "parallel"
+	AlgorithmWeighted = "weighted"
+
+	defaultParallelConcurrent = 3
+	queryTimeout              = time.Second * 5
 )
 
 type Args struct {
 	Upstreams  []UpstreamConfig `yaml:"upstreams"`
 	Concurrent int              `yaml:"concurrent"`
+	Algorithm  string           `yaml:"algorithm"` // random(default)|serial|parallel|weighted
 
 	// Global options.
-	Socks5       string `yaml:"socks5"`
-	SoMark       int    `yaml:"so_mark"`
-	BindToDevice string `yaml:"bind_to_device"`
-	Bootstrap    string `yaml:"bootstrap"`
-	BootstrapVer int    `yaml:"bootstrap_version"`
+	Socks5        string `yaml:"socks5"`
+	SoMark        int    `yaml:"so_mark"`
+	BindToDevice  string `yaml:"bind_to_device"`
+	Bootstrap     string `yaml:"bootstrap"`
+	BootstrapExec string `yaml:"bootstrap_exec"`
+	BootstrapVer  int    `yaml:"bootstrap_version"`
 }
 
 type UpstreamConfig struct {
-	Tag         string `yaml:"tag"`
-	Addr        string `yaml:"addr"` // Required.
-	DialAddr    string `yaml:"dial_addr"`
-	IdleTimeout int    `yaml:"idle_timeout"`
+	Tag         string  `yaml:"tag"`
+	Addr        string  `yaml:"addr"` // Required.
+	DialAddr    string  `yaml:"dial_addr"`
+	IdleTimeout int     `yaml:"idle_timeout"`
+	QPS         float64 `yaml:"qps"`
+	Burst       int     `yaml:"burst"`
 
 	// Deprecated: This option has no affect.
 	// TODO: (v6) Remove this option.
@@ -77,15 +88,16 @@ type UpstreamConfig struct {
 	EnableHTTP3        bool `yaml:"enable_http3"`
 	InsecureSkipVerify bool `yaml:"insecure_skip_verify"`
 
-	Socks5       string `yaml:"socks5"`
-	SoMark       int    `yaml:"so_mark"`
-	BindToDevice string `yaml:"bind_to_device"`
-	Bootstrap    string `yaml:"bootstrap"`
-	BootstrapVer int    `yaml:"bootstrap_version"`
+	Socks5        string `yaml:"socks5"`
+	SoMark        int    `yaml:"so_mark"`
+	BindToDevice  string `yaml:"bind_to_device"`
+	Bootstrap     string `yaml:"bootstrap"`
+	BootstrapExec string `yaml:"bootstrap_exec"`
+	BootstrapVer  int    `yaml:"bootstrap_version"`
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	f, err := NewForward(args.(*Args), Opts{Logger: bp.L(), MetricsTag: bp.Tag()})
+	f, err := NewForward(args.(*Args), Opts{Logger: bp.L(), MetricsTag: bp.Tag(), Manager: bp.M()})
 	if err != nil {
 		return nil, err
 	}
@@ -100,8 +112,9 @@ var _ sequence.Executable = (*Forward)(nil)
 var _ sequence.QuickConfigurableExec = (*Forward)(nil)
 
 type Forward struct {
-	args *Args
-
+	args         *Args
+	algorithm    string
+	parallel     int
 	logger       *zap.Logger
 	us           []*upstreamWrapper
 	tag2Upstream map[string]*upstreamWrapper // for fast tag lookup only.
@@ -110,6 +123,35 @@ type Forward struct {
 type Opts struct {
 	Logger     *zap.Logger
 	MetricsTag string
+	Manager    *coremain.MosdnsNeo
+}
+
+func normalizeSelection(algorithm string, concurrent int) (string, int, error) {
+	if concurrent < 0 {
+		return "", 0, fmt.Errorf("invalid concurrent %d: must be >= 0", concurrent)
+	}
+	algorithm = strings.ToLower(strings.TrimSpace(algorithm))
+	if algorithm == "" {
+		if concurrent > 0 {
+			algorithm = AlgorithmParallel
+		} else {
+			algorithm = AlgorithmRandom
+		}
+	}
+	switch algorithm {
+	case AlgorithmRandom, AlgorithmSerial, AlgorithmWeighted:
+		if concurrent > 0 {
+			return "", 0, errors.New("concurrent is only valid for parallel algorithm")
+		}
+		return algorithm, 0, nil
+	case AlgorithmParallel:
+		if concurrent == 0 {
+			concurrent = defaultParallelConcurrent
+		}
+		return algorithm, concurrent, nil
+	default:
+		return "", 0, fmt.Errorf("invalid algorithm %q", algorithm)
+	}
 }
 
 // NewForward inits a Forward from given args.
@@ -122,8 +164,15 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 		opt.Logger = zap.NewNop()
 	}
 
+	algorithm, parallel, err := normalizeSelection(args.Algorithm, args.Concurrent)
+	if err != nil {
+		return nil, err
+	}
+
 	f := &Forward{
 		args:         args,
+		algorithm:    algorithm,
+		parallel:     parallel,
 		logger:       opt.Logger,
 		tag2Upstream: make(map[string]*upstreamWrapper),
 	}
@@ -132,27 +181,94 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 		utils.SetDefaultString(&c.Socks5, args.Socks5)
 		utils.SetDefaultUnsignNum(&c.SoMark, args.SoMark)
 		utils.SetDefaultString(&c.BindToDevice, args.BindToDevice)
-		utils.SetDefaultString(&c.Bootstrap, args.Bootstrap)
+		if strings.TrimSpace(c.Bootstrap) == "" && strings.TrimSpace(c.BootstrapExec) == "" {
+			c.Bootstrap = args.Bootstrap
+			c.BootstrapExec = args.BootstrapExec
+		}
 		utils.SetDefaultUnsignNum(&c.BootstrapVer, args.BootstrapVer)
 	}
 
-	for i, c := range args.Upstreams {
+	type resolvedConfig struct {
+		cfg      UpstreamConfig
+		resolver bootstrap.Resolver
+	}
+	execResolvers := make(map[string]bootstrap.Resolver)
+	configs := make([]resolvedConfig, 0, len(args.Upstreams))
+
+	for i := range args.Upstreams {
+		c := args.Upstreams[i]
 		if len(c.Addr) == 0 {
 			return nil, fmt.Errorf("#%d upstream invalid args, addr is required", i)
 		}
 		applyGlobal(&c)
 
+		if math.IsNaN(c.QPS) || math.IsInf(c.QPS, 0) || c.QPS < 0 {
+			return nil, fmt.Errorf("#%d upstream invalid args, invalid qps %v", i, c.QPS)
+		}
+		if c.Burst < 0 {
+			return nil, fmt.Errorf("#%d upstream invalid args, invalid burst %d", i, c.Burst)
+		}
+		if c.QPS > 0 && c.Burst == 0 {
+			c.Burst = 1
+		}
+
+		c.Bootstrap = strings.TrimSpace(c.Bootstrap)
+		if strings.EqualFold(c.Bootstrap, "system") {
+			c.Bootstrap = ""
+		}
+		c.BootstrapExec = strings.TrimSpace(c.BootstrapExec)
+		if c.Bootstrap != "" && c.BootstrapExec != "" {
+			return nil, fmt.Errorf("#%d upstream invalid args, bootstrap and bootstrap_exec cannot both be set", i)
+		}
+		if c.Bootstrap != "" || c.BootstrapExec != "" {
+			switch c.BootstrapVer {
+			case 0, 4, 6:
+			default:
+				return nil, fmt.Errorf("#%d upstream invalid args, invalid bootstrap_version %d", i, c.BootstrapVer)
+			}
+		}
+
+		var resolver bootstrap.Resolver
+		if c.BootstrapExec != "" {
+			tag := c.BootstrapExec
+			r, ok := execResolvers[tag]
+			if !ok {
+				if opt.Manager == nil {
+					return nil, fmt.Errorf("cannot find bootstrap executable %s", tag)
+				}
+				p := opt.Manager.GetPlugin(tag)
+				if p == nil {
+					return nil, fmt.Errorf("cannot find bootstrap executable %s", tag)
+				}
+				exec := sequence.ToExecutable(p)
+				if exec == nil {
+					return nil, fmt.Errorf("plugin %s is not executable", tag)
+				}
+				r = newExecBootstrapResolver(exec, tag)
+				execResolvers[tag] = r
+			}
+			resolver = r
+		}
+		configs = append(configs, resolvedConfig{cfg: c, resolver: resolver})
+	}
+
+	for i, rc := range configs {
+		c := rc.cfg
 		uw := newWrapper(c, opt.MetricsTag)
+		if c.QPS > 0 {
+			uw.limiter = rate.NewLimiter(rate.Limit(c.QPS), c.Burst)
+		}
 		uOpt := upstream.Opt{
-			DialAddr:       c.DialAddr,
-			Socks5:         c.Socks5,
-			SoMark:         c.SoMark,
-			BindToDevice:   c.BindToDevice,
-			IdleTimeout:    time.Duration(c.IdleTimeout) * time.Second,
-			EnablePipeline: c.EnablePipeline,
-			EnableHTTP3:    c.EnableHTTP3,
-			Bootstrap:      c.Bootstrap,
-			BootstrapVer:   c.BootstrapVer,
+			DialAddr:          c.DialAddr,
+			Socks5:            c.Socks5,
+			SoMark:            c.SoMark,
+			BindToDevice:      c.BindToDevice,
+			IdleTimeout:       time.Duration(c.IdleTimeout) * time.Second,
+			EnablePipeline:    c.EnablePipeline,
+			EnableHTTP3:       c.EnableHTTP3,
+			Bootstrap:         c.Bootstrap,
+			BootstrapResolver: rc.resolver,
+			BootstrapVer:      c.BootstrapVer,
 			TLSConfig: &tls.Config{
 				InsecureSkipVerify: c.InsecureSkipVerify,
 				ClientSessionCache: tls.NewLRUClientSessionCache(4),
@@ -255,91 +371,37 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	}
 	opcode, wantID, uqid := q.Opcode, q.Id, qCtx.Id()
 
-	concurrent := f.args.Concurrent
-	if concurrent <= 0 {
-		concurrent = 1
-	}
-	if concurrent > maxConcurrentQueries {
-		concurrent = maxConcurrentQueries
-	}
-
-	type res struct {
-		r   *dns.Msg
-		err error
-	}
-
-	// Derive all per-upstream contexts from the caller context and cancel losers
-	// as soon as a result is returned. A single upstream failure only affects
-	// its own goroutine.
 	exchangeCtx, cancelExchange := context.WithCancel(ctx)
-	defer cancelExchange()
-
-	resChan := make(chan res)
-	done := make(chan struct{})
-	defer close(done)
-
-	r := rand.IntN(len(us))
-	for i := 0; i < concurrent; i++ {
-		u := us[(r+i)%len(us)]
-		qc := copyPayload(queryPayload)
-		go func() {
-			defer pool.ReleaseBuf(qc)
-			upstreamCtx, cancel := context.WithTimeout(exchangeCtx, queryTimeout)
-			defer cancel()
-
-			var r *dns.Msg
-			respPayload, err := u.ExchangeContext(upstreamCtx, *qc)
-			if err == nil {
-				if respPayload == nil {
-					err = errors.New("upstream returned nil response")
-				} else {
-					r = new(dns.Msg)
-					err = r.Unpack(*respPayload)
-					pool.ReleaseBuf(respPayload)
-					if err == nil {
-						err = validateResponse(r, opcode, question, wantID)
-					}
-					if err != nil {
-						r = nil
-					}
-				}
-			}
-			if err != nil {
-				f.logger.Warn(
-					"upstream error",
-					zap.Uint32("uqid", uqid),
-					zap.String("qname", question.Name),
-					zap.Uint16("qclass", question.Qclass),
-					zap.Uint16("qtype", question.Qtype),
-					zap.String("upstream", u.name()),
-					zap.Error(err),
-				)
-			}
-			select {
-			case resChan <- res{r: r, err: err}:
-			case <-done:
-			}
-		}()
+	st := &exchangeState{
+		f:            f,
+		callerCtx:    ctx,
+		ctx:          exchangeCtx,
+		question:     question,
+		opcode:       opcode,
+		wantID:       wantID,
+		uqid:         uqid,
+		payload:      queryPayload,
+		resCh:        make(chan attemptResult, len(us)),
+		waitDeadline: time.Now().Add(queryTimeout),
 	}
+	defer func() {
+		cancelExchange()
+		st.wg.Wait()
+	}()
 
-	for i := 0; i < concurrent; i++ {
-		select {
-		case res := <-resChan:
-			r, err := res.r, res.err
-			if err != nil || r == nil {
-				continue
-			}
-
-			// Retry until the last
-			if i < concurrent-1 && r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
-				continue
-			}
-			return r, nil
-		case <-ctx.Done():
-			return nil, context.Cause(ctx)
-		}
+	candidates := append([]*upstreamWrapper(nil), us...)
+	switch f.algorithm {
+	case AlgorithmSerial:
+		return st.runSerial(candidates)
+	case AlgorithmWeighted:
+		return st.runWeighted(candidates)
+	case AlgorithmParallel:
+		shuffleUpstreams(candidates)
+		return st.runParallel(candidates)
+	default:
+		shuffleUpstreams(candidates)
+		return st.runSerial(candidates)
 	}
-	return nil, errors.New("all upstream servers failed")
 }
 
 func validateResponse(r *dns.Msg, opcode int, question dns.Question, wantID uint16) error {
@@ -370,7 +432,6 @@ func validateResponse(r *dns.Msg, opcode int, question dns.Question, wantID uint
 
 func quickSetup(bq sequence.BQ, s string) (any, error) {
 	args := new(Args)
-	args.Concurrent = maxConcurrentQueries
 	for _, u := range strings.Fields(s) {
 		args.Upstreams = append(args.Upstreams, UpstreamConfig{Addr: u})
 	}

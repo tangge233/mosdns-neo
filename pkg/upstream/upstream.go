@@ -105,6 +105,10 @@ type Opt struct {
 	// It must be an IP address. Port is optional.
 	Bootstrap string
 
+	// BootstrapResolver resolves the upstream server domain address using a
+	// custom resolver. It cannot be used together with Bootstrap.
+	BootstrapResolver bootstrap.Resolver
+
 	// Bootstrap version. One of 0 (default equals 4), 4, 6.
 	// TODO: Support dual-stack.
 	BootstrapVer int
@@ -136,6 +140,9 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 	}
 	if opt.EventObserver == nil {
 		opt.EventObserver = nopEO{}
+	}
+	if opt.BootstrapResolver != nil && len(opt.Bootstrap) > 0 {
+		return nil, errors.New("bootstrap and bootstrap_resolver cannot both be set")
 	}
 
 	// parse protocol and server addr. A bare IPv6 literal cannot be passed as
@@ -190,7 +197,20 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 				return ua, nil
 			}, nil
 		} else { // Not an ip, assuming it's a domain name.
-			if bootstrapAp.IsValid() {
+			if opt.BootstrapResolver != nil {
+				bs, err := bootstrap.NewWithResolver(host, port, opt.BootstrapVer, opt.BootstrapResolver, opt.Logger)
+				if err != nil {
+					return nil, err
+				}
+
+				return func(ctx context.Context) (*net.UDPAddr, error) {
+					s, err := bs.GetAddrPortStr(ctx)
+					if err != nil {
+						return nil, fmt.Errorf("bootstrap failed, %w", err)
+					}
+					return net.ResolveUDPAddr("udp", s)
+				}, nil
+			} else if bootstrapAp.IsValid() {
 				// Bootstrap enabled.
 				bs, err := bootstrap.New(host, port, bootstrapAp, opt.BootstrapVer, opt.Logger)
 				if err != nil {
@@ -245,7 +265,20 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 				return nil, errors.New("addr must be an ip address")
 			}
 			// Host is not an ip addr, assuming it is a domain.
-			if bootstrapAp.IsValid() {
+			if opt.BootstrapResolver != nil {
+				bs, err := bootstrap.NewWithResolver(host, port, opt.BootstrapVer, opt.BootstrapResolver, opt.Logger)
+				if err != nil {
+					return nil, err
+				}
+
+				return func(ctx context.Context) (net.Conn, error) {
+					dialAddr, err := bs.GetAddrPortStr(ctx)
+					if err != nil {
+						return nil, fmt.Errorf("bootstrap failed, %w", err)
+					}
+					return dialer.DialContext(ctx, "tcp", dialAddr)
+				}, nil
+			} else if bootstrapAp.IsValid() {
 				// Bootstrap enabled.
 				bs, err := bootstrap.New(host, port, bootstrapAp, opt.BootstrapVer, opt.Logger)
 				if err != nil {
