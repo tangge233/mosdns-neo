@@ -31,6 +31,10 @@ import (
 
 const (
 	DnsHeaderLen = 12 // minimum dns msg size
+
+	// Read TCP-framed DNS bodies in bounded chunks so a peer that only sends
+	// the length prefix cannot force a full 64KB allocation per connection.
+	tcpBodyReadChunkSize = 4096
 )
 
 var (
@@ -51,17 +55,35 @@ func ReadRawMsgFromTCP(c io.Reader) (*[]byte, error) {
 	}
 
 	// dns length
-	length := binary.BigEndian.Uint16(*h)
+	length := int(binary.BigEndian.Uint16(*h))
 	if length <= DnsHeaderLen {
 		return nil, ErrPayloadTooSmall
 	}
 
-	b := pool.GetBuf(int(length))
-	_, err = io.ReadFull(c, *b)
-	if err != nil {
-		pool.ReleaseBuf(b)
-		return nil, err
+	chunkSize := length
+	if chunkSize > tcpBodyReadChunkSize {
+		chunkSize = tcpBodyReadChunkSize
 	}
+	chunk := pool.GetBuf(chunkSize)
+	defer pool.ReleaseBuf(chunk)
+
+	// Do not allocate the full declared body up front. Grow only as bytes
+	// actually arrive; the caller still receives a pooled buffer on success.
+	body := make([]byte, 0, min(length, 512))
+	for remaining := length; remaining > 0; {
+		n := remaining
+		if n > len(*chunk) {
+			n = len(*chunk)
+		}
+		if _, err := io.ReadFull(c, (*chunk)[:n]); err != nil {
+			return nil, err
+		}
+		body = append(body, (*chunk)[:n]...)
+		remaining -= n
+	}
+
+	b := pool.GetBuf(length)
+	copy(*b, body)
 	return b, nil
 }
 
