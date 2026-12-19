@@ -10,10 +10,6 @@ import (
 	"go.uber.org/zap"
 )
 
-func newTestBootstrap(addr net.Addr) *Bootstrap {
-	return &Bootstrap{fqdn: "bootstrap.example.", port: 853, logger: zap.NewNop()}
-}
-
 func TestValidateResp(t *testing.T) {
 	bs := &Bootstrap{fqdn: "bootstrap.example.", port: 853}
 	q := new(dns.Msg)

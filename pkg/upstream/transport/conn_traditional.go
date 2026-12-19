@@ -234,12 +234,6 @@ func (dc *TraditionalDnsConn) getQueueC(qid uint16) chan<- *[]byte {
 	return dc.queue[uint32(qid)]
 }
 
-func (dc *TraditionalDnsConn) queueLen() int {
-	dc.queueMu.RLock()
-	defer dc.queueMu.RUnlock()
-	return len(dc.queue) + dc.reservedQuery
-}
-
 func randomQID() uint16 {
 	var b [2]byte
 	if _, err := rand.Read(b[:]); err == nil {

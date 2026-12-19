@@ -42,8 +42,6 @@ type Value interface {
 // Cache is a simple map cache that stores values in memory.
 // It is safe for concurrent use.
 type Cache[K Key, V Value] struct {
-	opts Opts
-
 	closed      atomic.Bool
 	closeNotify chan struct{}
 	m           *concurrent_map.Map[K, *elem[V]]
@@ -120,7 +118,6 @@ func (c *Cache[K, V]) Store(key K, v V, expirationTime time.Time) {
 		expirationTime: expirationTime,
 	}
 	c.m.Set(key, e)
-	return
 }
 
 func (c *Cache[K, V]) gcLoop(interval time.Duration) {

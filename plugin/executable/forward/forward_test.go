@@ -50,7 +50,7 @@ func newTestForward(us ...upstream.Upstream) *Forward {
 	}
 	for i, u := range us {
 		cfg := UpstreamConfig{Tag: fmt.Sprintf("u%d", i), Addr: fmt.Sprintf("udp://127.0.0.1:%d", i)}
-		uw := newWrapper(i, cfg, "test")
+		uw := newWrapper(cfg, "test")
 		uw.u = u
 		f.us = append(f.us, uw)
 	}

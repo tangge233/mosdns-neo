@@ -38,16 +38,6 @@ const (
 
 var (
 	nopLogger = mlog.Nop()
-
-	// options that can forward to upstream
-	queryForwardEDNS0Option = map[uint16]struct{}{
-		dns.EDNS0SUBNET: {},
-	}
-
-	// options that useless for downstream
-	respRemoveEDNS0Option = map[uint16]struct{}{
-		dns.EDNS0PADDING: {},
-	}
 )
 
 type EntryHandlerOpts struct {
@@ -144,11 +134,4 @@ func getValidUDPSize(opt *dns.OPT) int {
 		s = dns.MinMsgSize
 	}
 	return int(s)
-}
-
-func newOpt() *dns.OPT {
-	opt := new(dns.OPT)
-	opt.Hdr.Name = "."
-	opt.Hdr.Rrtype = dns.TypeOPT
-	return opt
 }

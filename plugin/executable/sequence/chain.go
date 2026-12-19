@@ -96,10 +96,6 @@ checkMatchesLoop:
 	return nil
 }
 
-func (w *ChainWalker) nop() bool {
-	return w.p >= len(w.chain)
-}
-
 func (s *Sequence) buildChain(bq BQ, rs []RuleConfig) error {
 	c := make([]*ChainNode, 0, len(rs))
 	for ri, r := range rs {

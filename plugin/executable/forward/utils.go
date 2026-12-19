@@ -25,13 +25,10 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
-	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/zap/zapcore"
 )
 
 type upstreamWrapper struct {
-	idx             int
 	u               upstream.Upstream
 	cfg             UpstreamConfig
 	queryTotal      prometheus.Counter
@@ -54,7 +51,7 @@ func (uw *upstreamWrapper) OnEvent(typ upstream.Event) {
 
 // newWrapper inits all metrics.
 // Note: upstreamWrapper.u still needs to be set.
-func newWrapper(idx int, cfg UpstreamConfig, pluginTag string) *upstreamWrapper {
+func newWrapper(cfg UpstreamConfig, pluginTag string) *upstreamWrapper {
 	lb := map[string]string{"upstream": cfg.Tag, "tag": pluginTag}
 	return &upstreamWrapper{
 		cfg: cfg,
@@ -136,20 +133,6 @@ func (uw *upstreamWrapper) ExchangeContext(ctx context.Context, m []byte) (*[]by
 
 func (uw *upstreamWrapper) Close() error {
 	return uw.u.Close()
-}
-
-type queryInfo dns.Msg
-
-func (q *queryInfo) MarshalLogObject(encoder zapcore.ObjectEncoder) error {
-	if len(q.Question) != 1 {
-		encoder.AddBool("odd_question", true)
-	} else {
-		question := q.Question[0]
-		encoder.AddString("qname", question.Name)
-		encoder.AddUint16("qtype", question.Qtype)
-		encoder.AddUint16("qclass", question.Qclass)
-	}
-	return nil
 }
 
 func copyPayload(b *[]byte) *[]byte {
