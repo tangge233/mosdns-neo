@@ -60,4 +60,4 @@
 
 普通执行器执行后自动进入下一条规则：
 
-`forward`、`fallback`、`hosts`、`arbitrary`、`ttl`、`black_hole`、`drop_resp`、`debug_print`、`sleep`、`ipset`、`nftset`、`mark`。
+`forward`、`fallback`、`hosts`、`arbitrary`、`ttl`、`black_hole`、`drop_resp`、`debug_print`、`sleep`、`mark`。

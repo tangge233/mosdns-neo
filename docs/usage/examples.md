@@ -147,8 +147,8 @@ plugins:
 2. **插件顺序**：引用型插件（`sequence` 中的 `$tag`、`fallback` 的 primary/secondary、`domain_set`/`ip_set` 的 `sets`、服务端 `entry`、`forward` 的 `bootstrap_exec` 等）必须在引用之前定义；`include` 文件先于主文件加载。
 3. **全局超时**：入口查询固定 5 秒超时；`forward` 单次查询也受 5 秒约束；`cache` 惰性刷新独立使用 5 秒超时。
 4. **缓存与后续规则**：`cache` 命中后仍会执行后续规则，必须显式 `has_resp → accept`。
-5. **快速执行器与插件类型区分**：`black_hole`、`ttl`、`debug_print`、`drop_resp`、`query_summary`、`metrics_collector`、`forward_edns0opt`、`prefer_ipv4`/`prefer_ipv6`、`ipset`、`nftset`、`mark` 没有独立的 `type` 注册，只能在 `sequence` 中内联使用；`rate_limiter` 只能作为具名插件并用 `$tag` 引用为匹配器。
-6. **平台差异**：`ipset`、`nftset` 仅在 Linux 生效，其他平台为空操作；`so_mark`/`bind_to_device` 也仅在 Linux 生效。
+5. **快速执行器与插件类型区分**：`black_hole`、`ttl`、`debug_print`、`drop_resp`、`query_summary`、`metrics_collector`、`forward_edns0opt`、`prefer_ipv4`/`prefer_ipv6`、`mark` 没有独立的 `type` 注册，只能在 `sequence` 中内联使用；`rate_limiter` 只能作为具名插件并用 `$tag` 引用为匹配器。
+6. **平台差异**：`so_mark`/`bind_to_device` 仅在 Linux 生效。
 7. **TLS 证书**：`tcp_server`/`http_server` 同时配置 `cert` 与 `key` 才启用 TLS；`quic_server` 必须配置。
 8. **服务端默认值**：`udp_server`/`tcp_server`/`http_server`/`quic_server` 建议始终显式写 `listen`；`tcp_server` 的 `idle_timeout` 省略时为 10 秒，`http_server` 建议显式配置 `idle_timeout`（否则空闲超时会回退到内部 1 秒 `ReadTimeout`）。
 9. **DoH 客户端要求**：GET 必须带 `Accept: application/dns-message`，POST 必须带 `Content-Type: application/dns-message`。

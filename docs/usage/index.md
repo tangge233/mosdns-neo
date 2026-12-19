@@ -69,7 +69,7 @@ mosdns-neo start -c config.yaml
 | [DNS 选项、TTL 与双栈](./dns-options.md) | `ecs_handler`、`forward_edns0opt`、`ttl`、`prefer_ipv4`/`prefer_ipv6` |
 | [本地应答与重定向](./local-answers.md) | `hosts`、`arbitrary`、`redirect`、`reverse_lookup` |
 | [分流策略](./routing.md) | `rate_limiter`、`fallback` |
-| [辅助执行器](./helpers.md) | `black_hole`、`drop_resp`、`debug_print`、`query_summary`、`metrics_collector`、`sleep`、`ipset`、`nftset` |
+| [辅助执行器](./helpers.md) | `black_hole`、`drop_resp`、`debug_print`、`query_summary`、`metrics_collector`、`sleep` |
 | [服务端插件](./servers.md) | `udp_server`、`tcp_server`（DoT）、`http_server`（DoH）、`quic_server`（DoQ） |
 | [示例与注意事项](./examples.md) | 完整配置示例与常见约束 |
 | [部署安全](./security.md) | 开放解析器、管理接口、TLS、权限与配置保护 |
