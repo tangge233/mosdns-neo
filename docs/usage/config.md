@@ -15,6 +15,7 @@ include:               # 可选，包含其他配置文件（相对工作目录�
 
 api:
   http: 127.0.0.1:9091 # 可选，HTTP API/指标服务监听地址
+  allow_public: false  # 默认只允许回环/私有(RFC 1918、ULA)/链路本地地址访问
 
 plugins:               # 插件列表，按顺序初始化
   - tag: my_plugin     # 可选；省略时自动命名，无法被引用
@@ -67,7 +68,7 @@ plugins:               # 插件列表，按顺序初始化
    - `entry` 返回错误 → 返回 `SERVFAIL`。
    - `entry` 正常结束但没有响应 → 返回 `REFUSED`。
 4. 响应统一设置 `RA=1`；若客户端带 EDNS OPT，则附加 `RespOpt`。
-5. UDP 响应按客户端声明 UDP 大小截断（最小 512 字节）。
+5. UDP 响应按客户端声明的 EDNS UDP 大小截断（最小 512、最大 4096 字节）。
 
 `ServerMeta` 中可被匹配器读取的字段：
 
@@ -85,12 +86,12 @@ plugins:               # 插件列表，按顺序初始化
 
 ## API 与监控
 
-顶层配置 `api.http` 启动 HTTP 服务（如 `127.0.0.1:9091`），提供：
+顶层配置 `api.http` 启动 HTTP 服务（如 `127.0.0.1:9091`）。默认仅允许回环、RFC 1918 私有地址、IPv6 ULA 和链路本地地址访问（其余来源返回 403）；如确需从公网访问，必须显式设置 `api.allow_public: true`，并自行在其前方增加认证/访问控制。服务端配置了读写超时与请求头上限。提供：
 
 | 路径 | 说明 |
 | --- | --- |
 | `GET /metrics` | Prometheus 指标（含 Go/进程指标与各插件指标，统一前缀 `mosdns_neo_`）。 |
 | `GET /debug/pprof/...` | Go pprof（`/debug/pprof/`、`cmdline`、`profile`、`symbol`、`trace`）。 |
-| `/plugins/<tag>/...` | 插件自行注册的 API（见 `cache`、`reverse_lookup`）。 |
+| `/plugins/<tag>/...` | 插件自行注册的 API（如 `cache` 的 `POST /flush`、`GET /dump`、`POST /load_dump`；`reverse_lookup` 的 `GET /?ip=...`）。 |
 
 访问未匹配路径时，会返回所有可用路由列表。

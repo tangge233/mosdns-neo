@@ -29,10 +29,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tangge233/mosdns-neo/mlog"
 	"github.com/tangge233/mosdns-neo/pkg/safe_close"
+	"github.com/tangge233/mosdns-neo/pkg/utils"
 	"go.uber.org/zap"
 	"io"
 	"net/http"
 	"net/http/pprof"
+	"net/netip"
+	"time"
 )
 
 type MosdnsNeo struct {
@@ -63,30 +66,6 @@ func NewMosdnsNeo(cfg *Config) (*MosdnsNeo, error) {
 	}
 	// This must be called after m.httpMux and m.metricsReg been set.
 	m.initHttpMux()
-
-	// Start http api server
-	if httpAddr := cfg.API.HTTP; len(httpAddr) > 0 {
-		httpServer := &http.Server{
-			Addr:    httpAddr,
-			Handler: m.httpMux,
-		}
-		m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
-			defer done()
-			errChan := make(chan error, 1)
-			go func() {
-				m.logger.Info("starting api http server", zap.String("addr", httpAddr))
-				errChan <- httpServer.ListenAndServe()
-			}()
-			select {
-			case err := <-errChan:
-				m.sc.SendCloseSignal(err)
-			case <-closeSignal:
-				_ = httpServer.Close()
-			}
-		})
-	}
-
-	// Load plugins.
 
 	// Close all plugins on signal.
 	// From here, call m.sc.SendCloseSignal() if any plugin failed to load.
@@ -119,7 +98,49 @@ func NewMosdnsNeo(cfg *Config) (*MosdnsNeo, error) {
 	}
 	m.logger.Info("all plugins are loaded")
 
+	// Start http api server only after plugins are loaded, so an early API
+	// failure cannot race with plugin loading during shutdown.
+	if httpAddr := cfg.API.HTTP; len(httpAddr) > 0 {
+		httpServer := &http.Server{
+			Addr:              httpAddr,
+			Handler:           wrapAPIAccess(m.httpMux, cfg.API.AllowPublic),
+			ReadHeaderTimeout: time.Second * 5,
+			ReadTimeout:       time.Second * 30,
+			WriteTimeout:      time.Minute * 5,
+			IdleTimeout:       time.Minute,
+			MaxHeaderBytes:    1 << 20,
+		}
+		m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
+			defer done()
+			errChan := make(chan error, 1)
+			go func() {
+				m.logger.Info("starting api http server", zap.String("addr", httpAddr))
+				errChan <- httpServer.ListenAndServe()
+			}()
+			select {
+			case err := <-errChan:
+				m.sc.SendCloseSignal(err)
+			case <-closeSignal:
+				_ = httpServer.Close()
+			}
+		})
+	}
+
 	return m, nil
+}
+
+func wrapAPIAccess(next http.Handler, allowPublic bool) http.Handler {
+	if allowPublic {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ap, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil || !utils.IsPrivateAddr(ap.Addr()) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // NewTestMosdnsNeoWithPlugins returns a mosdns-neo instance for testing.

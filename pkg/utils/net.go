@@ -24,6 +24,16 @@ import (
 	"net/netip"
 )
 
+// IsPrivateAddr reports whether addr is a loopback, RFC 1918/ULA private, or
+// link-local unicast address. IPv4-mapped IPv6 addresses are unmapped first.
+func IsPrivateAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
 // GetIPFromAddr returns a net.IP from the given net.Addr.
 // addr can be *net.TCPAddr, *net.UDPAddr, *net.IPNet, *net.IPAddr
 // Will return nil otherwise.

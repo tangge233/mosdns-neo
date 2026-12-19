@@ -47,4 +47,7 @@ type PluginConfig struct {
 
 type APIConfig struct {
 	HTTP string `yaml:"http"`
+	// AllowPublic disables the default private-network-only access check for
+	// the API server. Only enable it when the API is otherwise protected.
+	AllowPublic bool `yaml:"allow_public"`
 }
