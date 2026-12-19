@@ -72,6 +72,7 @@ mosdns-neo start -c config.yaml
 | [辅助执行器](./helpers.md) | `black_hole`、`drop_resp`、`debug_print`、`query_summary`、`metrics_collector`、`sleep`、`ipset`、`nftset` |
 | [服务端插件](./servers.md) | `udp_server`、`tcp_server`（DoT）、`http_server`（DoH）、`quic_server`（DoQ） |
 | [示例与注意事项](./examples.md) | 完整配置示例与常见约束 |
+| [部署安全](./security.md) | 开放解析器、管理接口、TLS、权限与配置保护 |
 
 ## 阅读建议
 
@@ -80,3 +81,4 @@ mosdns-neo start -c config.yaml
 3. 选择上游或调优：看 [forward — 上游转发](./forward.md) 与 [cache — 缓存](./cache.md)。
 4. 对外提供 DoH/DoT/DoQ：看 [服务端插件](./servers.md)。
 5. 完整可运行配置：直接参考 [示例与注意事项](./examples.md)。
+6. 对外部署前：确认 [部署安全](./security.md) 中的事项。
