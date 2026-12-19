@@ -22,14 +22,17 @@ package upstream
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/miekg/dns"
 )
@@ -175,6 +178,83 @@ func (c *trackingConn) Close() error {
 		c.active.Add(-1)
 	})
 	return c.Conn.Close()
+}
+
+func TestDoHHTTP2(t *testing.T) {
+	cert, err := utils.GenerateCertificate("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotProto atomic.Value
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gotProto.Store(req.Proto)
+		wire, err := base64.RawURLEncoding.DecodeString(req.URL.Query().Get("dns"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		q := new(dns.Msg)
+		if err := q.Unpack(wire); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		r := new(dns.Msg)
+		r.SetReply(q)
+		w.Header().Set("Content-Type", "application/dns-message")
+		wire, err = r.Pack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(wire)
+	})
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		Handler:   handler,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		Protocols: protocols,
+	}
+	go srv.ServeTLS(l, "", "")
+	defer srv.Close()
+
+	u, err := NewUpstream("https://"+l.Addr().String()+"/dns-query", Opt{
+		TLSConfig: &tls.Config{InsecureSkipVerify: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	q.Id = 0x1234
+	queryPayload, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	respPayload, err := u.ExchangeContext(ctx, queryPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.ReleaseBuf(respPayload)
+	resp := new(dns.Msg)
+	if err := resp.Unpack(*respPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Response || resp.Id != q.Id {
+		t.Fatalf("invalid response: response=%v id=%d", resp.Response, resp.Id)
+	}
+	if proto, _ := gotProto.Load().(string); proto != "HTTP/2.0" {
+		t.Fatalf("DoH negotiated %q, want HTTP/2.0", proto)
+	}
 }
 
 func TestDoTIdleTimeout(t *testing.T) {
