@@ -246,7 +246,9 @@ func randomQID() uint16 {
 // It returns a nil c if queue has too many queries.
 // Caller must call deleteQueueC to release the qid in queue.
 func (dc *TraditionalDnsConn) addQueueC() (qid uint16, c chan *[]byte) {
-	c = make(chan *[]byte)
+	// buffered so readLoop can deliver a response that arrives before
+	// exchange() starts receiving from the channel.
+	c = make(chan *[]byte, 1)
 	dc.queueMu.Lock()
 	defer dc.queueMu.Unlock()
 	for i := 0; i < 128; i++ {
