@@ -51,7 +51,8 @@
 ```
 
 - 支持 HTTP/1.1 与 HTTP/2；配置 `cert`/`key` 时启用 HTTPS（否则明文 HTTP）。不支持 HTTP/3 服务端。
-- `entries` 中每个路径映射到独立 `exec`；路径必须为合法 URL 路径（如 `/dns-query`）。
+- `listen` 必填（无内置默认地址）。
+- `entries` 中每个路径映射到独立 `exec`；路径必须为非空且以 `/` 开头，不能重复。
 - 同时支持 RFC 8484：
   - `GET /dns-query?dns=<base64url>`，需 `Accept` 包含 `application/dns-message`。
   - `POST /dns-query`，需 `Content-Type: application/dns-message`（允许带参数，如 `charset`）。

@@ -39,6 +39,6 @@
 | --- | --- |
 | `POST /plugins/<tag>/flush` | 清空缓存。 |
 | `GET /plugins/<tag>/dump` | 下载当前缓存 dump（application/octet-stream）。 |
-| `POST /plugins/<tag>/load_dump` | 上传 dump 载入缓存；请求体上限 128 MiB，解压后数据与条目数均有上限。 |
+| `POST /plugins/<tag>/load_dump` | 上传 dump 载入缓存；请求体上限 128 MiB，解压后数据上限 512 MiB、最多 1,048,576 条。 |
 
 **指标**：`mosdns_neo_cache_query_total`、`mosdns_neo_cache_hit_total`、`mosdns_neo_cache_lazy_hit_total`、`mosdns_neo_cache_size_current`（标签 `tag`）。

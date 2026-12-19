@@ -6,8 +6,8 @@
 exec: "black_hole 0.0.0.0 ::"
 ```
 
-- 参数为若干 IPv4/IPv6 地址。
-- 对单问题查询：`A` 且有 IPv4 时返回所有 IPv4（TTL 300）；`AAAA` 且有 IPv6 时返回所有 IPv6（TTL 300）。
+- 参数为至少一个 IPv4/IPv6 地址。
+- 对单问题且为 `IN` 类的查询：`A` 且有 IPv4 时返回所有 IPv4（TTL 300）；`AAAA` 且有 IPv6 时返回所有 IPv6（TTL 300）。
 - 其他情况不设置响应，继续后续规则。
 
 

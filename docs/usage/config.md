@@ -79,7 +79,7 @@ plugins:               # 插件列表，按顺序初始化
 | `UrlPath` | DoH 请求的 URL 路径 | `string_exp url_path ...` |
 | `FromUDP` | 是否 UDP 入站 | 内部用于截断 |
 
-查询上下文还会把客户端原始 OPT 与发往上游的 OPT 分离：`ClientOpt()` 为客户端原始 OPT（只读），`QOpt()` 为发往上游的 OPT；响应 OPT 通过 `RespOpt()` 输出。
+查询上下文还会把客户端原始 OPT 与发往上游的 OPT 分离：`ClientOpt()` 为客户端原始 OPT（只读），`QOpt()` 为发往上游的 OPT；响应 OPT 通过 `RespOpt()` 输出。客户端的 EDNS DO 位会同时保留在发往上游的 `QOpt()` 和响应 `RespOpt()` 中，以支持 DNSSEC 请求透传。
 
 
 ---

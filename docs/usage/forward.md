@@ -58,7 +58,7 @@
 | `insecure_skip_verify` | DoT/DoH/DoQ 跳过 TLS 证书校验。 |
 | `max_conns` | 已废弃，无效果。 |
 
-Bootstrap 说明：当上游 host 是域名时生效；解析结果按 TTL 更新（最短刷新间隔 5 分钟，失败 2 秒后重试，TTL 上限 3600 秒）。DoH/DoQ 的 SNI/Host 仍使用 `addr` 中的域名。
+Bootstrap 说明：当上游 host 是域名时生效；解析结果按 TTL 更新（最短刷新间隔 5 分钟，失败 2 秒后重试，TTL 上限 3600 秒）。刷新失败超过宽限窗口后旧地址会失效并拒绝继续使用。DoH/DoQ 的 SNI/Host 仍使用 `addr` 中的域名。
 
 **算法行为**：
 

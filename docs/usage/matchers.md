@@ -90,9 +90,9 @@
 | `ptr_ip` | `ptr_ip [ip\|$set\|&file]...` | 查询为 PTR 时，将 PTR 名称解析为 IP 后匹配。 |
 | `resp_ip` | `resp_ip [ip\|$set\|&file]...` | 响应 Answer 中的 A/AAAA 是否命中。 |
 | `client_ip` | `client_ip [ip\|$set\|&file]...` | 匹配客户端地址（`ServerMeta.ClientAddr`）。 |
-| `client_ecs` | `client_ecs [ip\|$set\|&file]...` | 匹配客户端原始 OPT 中 ECS 地址（忽略源掩码为 0 的项）。 |
+| `client_ecs` | `client_ecs [ip\|$set\|&file]...` | 匹配客户端原始 OPT 中 ECS 地址（按 `SourceNetmask` 掩码后匹配；忽略源掩码为 0 或非法的项）。 |
 | `env` | `env <KEY> [VALUE]` | 启动构建规则时检查环境变量是否存在；给出 `VALUE` 时要求相等。 |
-| `random` | `random <probability>` | 以概率返回 true，例如 `random 0.1`。 |
+| `random` | `random <probability>` | 以概率返回 true，例如 `random 0.1`；概率必须在 `[0, 1]` 内。 |
 | `string_exp` | 见下文 | 对 `url_path` / `server_name` / 环境变量做字符串匹配。 |
 | `mark` | `mark <uint32>...` | 匹配查询上下文中的标记。 |
 | `_true` | `_true` | 恒为真。 |
