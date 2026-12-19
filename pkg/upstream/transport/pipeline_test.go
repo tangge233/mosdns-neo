@@ -150,3 +150,42 @@ func Test_PipelineTransport(t *testing.T) {
 	pt.m.Unlock()
 	r.Equal(1, pl, "all connection should be remove then one will be opened")
 }
+
+func Test_PipelineTransport_TargetConns(t *testing.T) {
+	const target = 4
+	r := require.New(t)
+	dcControl := &dummyEchoDnsConnOpt{
+		mcq:                        100,
+		unblockExchange:            make(chan struct{}),
+		wantConcurrentExchangeCall: 1,
+	}
+	pt := NewPipelineTransport(PipelineOpts{
+		DialContext:                    func(context.Context) (DnsConn, error) { return &dummyEchoDnsConn{opt: dcControl}, nil },
+		MaxConcurrentQueryWhileDialing: 100,
+		TargetConns:                    target,
+	})
+	defer pt.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	q := new(dns.Msg)
+	q.SetQuestion("test.", dns.TypeA)
+	queryPayload, err := q.Pack()
+	r.NoError(err)
+
+	for i := 0; i < target; i++ {
+		_, err := pt.ExchangeContext(ctx, queryPayload)
+		r.NoError(err)
+	}
+	pt.m.Lock()
+	r.Equal(target, len(pt.conns))
+	pt.m.Unlock()
+
+	for i := 0; i < target*2; i++ {
+		_, err := pt.ExchangeContext(ctx, queryPayload)
+		r.NoError(err)
+	}
+	pt.m.Lock()
+	r.Equal(target, len(pt.conns), "should reuse established connections after reaching target")
+	pt.m.Unlock()
+}

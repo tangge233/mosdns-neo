@@ -47,7 +47,8 @@ import (
 )
 
 const (
-	tlsHandshakeTimeout = time.Second * 3
+	tlsHandshakeTimeout    = time.Second * 3
+	udpPipelineTargetConns = 8
 
 	// Maximum number of concurrent queries in one pipeline connection.
 	// See RFC 7766 7. Response Reordering.
@@ -308,7 +309,10 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			u: transport.NewPipelineTransport(transport.PipelineOpts{
 				DialContext:                    dialUdpPipeline,
 				MaxConcurrentQueryWhileDialing: maxConcurrentQueryPreConn,
-				Logger:                         opt.Logger,
+				// Spread UDP queries over several sockets/source ports so
+				// backend query IDs and ports are not trivially linkable.
+				TargetConns: udpPipelineTargetConns,
+				Logger:      opt.Logger,
 			}),
 			t: transport.NewReuseConnTransport(transport.ReuseConnOpts{DialContext: dialTcpNetConn}),
 		}, nil
