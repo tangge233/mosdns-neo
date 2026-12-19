@@ -44,6 +44,8 @@
 | `goto <sequence_tag>` | 转去执行目标 sequence，不再返回当前链的后续规则。 |
 
 > `jump`/`goto` 的参数是目标 `sequence` 插件的 tag，**不要加 `$`**；目标必须已在此前定义。
+>
+> 跨链嵌套的 `jump`/`goto` 共用顶层配置 `max_jump_depth`（默认 64）限制，超过上限会返回执行错误（查询 `SERVFAIL`），详见 [config.md](config.md)。
 
 内建匹配器：`_true`、`_false`。
 

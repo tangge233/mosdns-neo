@@ -23,9 +23,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"io"
+
+	"github.com/tangge233/mosdns-neo/coremain"
+	"github.com/tangge233/mosdns-neo/pkg/query_context"
 )
+
+// ErrJumpDepthExceeded is returned when nested jump/goto calls exceed the
+// configured max_jump_depth.
+var ErrJumpDepthExceeded = errors.New("jump depth exceeded")
 
 type ChainNode struct {
 	Matches []Matcher // Can be empty, indicates this node has no match specified.
@@ -42,16 +48,38 @@ type ChainNode struct {
 }
 
 type ChainWalker struct {
-	p        int
-	chain    []*ChainNode
-	jumpBack *ChainWalker
+	p            int
+	chain        []*ChainNode
+	jumpBack     *ChainWalker
+	maxJumpDepth int
+	jumpDepth    int
 }
 
 func NewChainWalker(chain []*ChainNode, jumpBack *ChainWalker) ChainWalker {
 	return ChainWalker{
-		chain:    chain,
-		jumpBack: jumpBack,
+		chain:        chain,
+		jumpBack:     jumpBack,
+		maxJumpDepth: coremain.DefaultMaxJumpDepth,
 	}
+}
+
+// descend returns a walker for a jump/goto target chain, incrementing the
+// nested jump depth and enforcing max_jump_depth.
+func (w ChainWalker) descend(chain []*ChainNode, jumpBack *ChainWalker) (ChainWalker, error) {
+	limit := w.maxJumpDepth
+	if limit <= 0 {
+		limit = coremain.DefaultMaxJumpDepth
+	}
+	depth := w.jumpDepth + 1
+	if depth > limit {
+		return ChainWalker{}, fmt.Errorf("%w: depth %d exceeds max_jump_depth %d", ErrJumpDepthExceeded, depth, limit)
+	}
+	return ChainWalker{
+		chain:        chain,
+		jumpBack:     jumpBack,
+		maxJumpDepth: limit,
+		jumpDepth:    depth,
+	}, nil
 }
 
 func (w *ChainWalker) ExecNext(ctx context.Context, qCtx *query_context.Context) error {
@@ -82,11 +110,8 @@ checkMatchesLoop:
 			p++
 			continue
 		case n.RE != nil:
-			next := ChainWalker{
-				p:        p + 1,
-				chain:    w.chain,
-				jumpBack: w.jumpBack,
-			}
+			next := *w
+			next.p = p + 1
 			return n.RE.Exec(ctx, qCtx, next)
 		default:
 			panic("n cannot be executed")

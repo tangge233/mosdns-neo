@@ -42,6 +42,7 @@ func init() {
 type Sequence struct {
 	chain            []*ChainNode
 	anonymousPlugins []any
+	maxJumpDepth     int
 }
 
 func (s *Sequence) Close() error {
@@ -58,7 +59,7 @@ func Init(bp *coremain.BP, args any) (any, error) {
 }
 
 func NewSequence(bq BQ, ra []RuleArgs) (*Sequence, error) {
-	s := &Sequence{}
+	s := &Sequence{maxJumpDepth: bq.M().MaxJumpDepth()}
 
 	var rc []RuleConfig
 	for _, ra := range ra {
@@ -73,5 +74,8 @@ func NewSequence(bq BQ, ra []RuleArgs) (*Sequence, error) {
 
 func (s *Sequence) Exec(ctx context.Context, qCtx *query_context.Context) error {
 	walker := NewChainWalker(s.chain, nil)
+	if s.maxJumpDepth > 0 {
+		walker.maxJumpDepth = s.maxJumpDepth
+	}
 	return walker.ExecNext(ctx, qCtx)
 }

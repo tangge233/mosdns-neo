@@ -20,14 +20,34 @@
 package coremain
 
 import (
+	"fmt"
+
 	"github.com/tangge233/mosdns-neo/mlog"
 )
+
+// DefaultMaxJumpDepth is the default limit for nested sequence jump/goto calls
+// within one top-level execution.
+const DefaultMaxJumpDepth = 64
 
 type Config struct {
 	Log     mlog.LogConfig `yaml:"log"`
 	Include []string       `yaml:"include"`
 	Plugins []PluginConfig `yaml:"plugins"`
 	API     APIConfig      `yaml:"api"`
+
+	// MaxJumpDepth limits nested jump/goto calls across sequence chains for
+	// one top-level execution. Zero uses DefaultMaxJumpDepth.
+	MaxJumpDepth int `yaml:"max_jump_depth"`
+}
+
+func resolveMaxJumpDepth(v int) (int, error) {
+	if v < 0 {
+		return 0, fmt.Errorf("invalid max_jump_depth %d: must be >= 0", v)
+	}
+	if v == 0 {
+		return DefaultMaxJumpDepth, nil
+	}
+	return v, nil
 }
 
 // PluginConfig represents a plugin config

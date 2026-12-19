@@ -87,7 +87,10 @@ type ActionJump struct {
 }
 
 func (a *ActionJump) Exec(ctx context.Context, qCtx *query_context.Context, next ChainWalker) error {
-	w := NewChainWalker(a.To, &next)
+	w, err := next.descend(a.To, &next)
+	if err != nil {
+		return err
+	}
 	return w.ExecNext(ctx, qCtx)
 }
 
@@ -105,8 +108,11 @@ type ActionGoto struct {
 	To []*ChainNode
 }
 
-func (a ActionGoto) Exec(ctx context.Context, qCtx *query_context.Context, _ ChainWalker) error {
-	w := NewChainWalker(a.To, nil)
+func (a ActionGoto) Exec(ctx context.Context, qCtx *query_context.Context, next ChainWalker) error {
+	w, err := next.descend(a.To, nil)
+	if err != nil {
+		return err
+	}
 	return w.ExecNext(ctx, qCtx)
 }
 

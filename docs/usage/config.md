@@ -17,6 +17,8 @@ api:
   http: 127.0.0.1:9091 # 可选，HTTP API/指标服务监听地址
   allow_public: false  # 默认只允许回环/私有(RFC 1918、ULA)/链路本地地址访问
 
+max_jump_depth: 64     # 可选，sequence 中 jump/goto 嵌套深度上限，默认 64
+
 plugins:               # 插件列表，按顺序初始化
   - tag: my_plugin     # 可选；省略时自动命名，无法被引用
     type: forward      # 必填
@@ -24,7 +26,8 @@ plugins:               # 插件列表，按顺序初始化
       ...
 ```
 
-- `include` 中的文件先于当前文件加载；被包含文件只会加载它自己的 `include` 与 `plugins`，不会覆盖主配置的 `log`/`api`。
+- `include` 中的文件先于当前文件加载；被包含文件只会加载它自己的 `include` 与 `plugins`，不会覆盖主配置的 `log`/`api`/`max_jump_depth`。
+- `max_jump_depth` 是全局唯一的跳转深度上限，按一次顶层 sequence 执行计：`jump`/`goto` 跨 sequence 链嵌套调用时每层递增 1，`return` 或目标链正常结束后回退；超限产生执行错误（查询返回 `SERVFAIL`）。省略或设为 `0` 使用默认值 64，设为负数会在启动时报错。
 - `plugins` 按声明顺序初始化。插件之间的引用在初始化时解析，因此**被引用的插件必须声明在引用者之前**（或位于更早加载的 `include` 中）。常见顺序：数据集合 → 上游/执行插件 → `sequence`/`fallback` → 服务端。
 - `tag` 必须全局唯一，重复会导致启动失败。
 - 未命名插件会得到形如 `anonymouse_<type>_<n>` 的内部 tag，无法在配置中引用。

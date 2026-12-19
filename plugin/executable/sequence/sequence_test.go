@@ -540,3 +540,114 @@ func assertOrder(t *testing.T, got, want []string) {
 		}
 	}
 }
+
+func Test_sequence_MaxJumpDepth(t *testing.T) {
+	newContext := func() *query_context.Context {
+		return query_context.NewContext(new(dns.Msg))
+	}
+
+	t.Run("depth boundary", func(t *testing.T) {
+		var ran int
+		chain := []*ChainNode{{E: ExecutableFunc(func(ctx context.Context, qCtx *query_context.Context) error {
+			ran++
+			return nil
+		})}}
+		for range 3 {
+			chain = []*ChainNode{{RE: &ActionJump{To: chain}}}
+		}
+
+		s := &Sequence{chain: chain, maxJumpDepth: 3}
+		if err := s.Exec(context.Background(), newContext()); err != nil {
+			t.Fatalf("depth at limit error = %v", err)
+		}
+		if ran != 1 {
+			t.Fatalf("leaf ran %d times, want 1", ran)
+		}
+
+		s.maxJumpDepth = 2
+		err := s.Exec(context.Background(), newContext())
+		if !errors.Is(err, ErrJumpDepthExceeded) {
+			t.Fatalf("depth over limit error = %v, want ErrJumpDepthExceeded", err)
+		}
+		if ran != 1 {
+			t.Fatalf("leaf ran %d times after rejection, want 1", ran)
+		}
+	})
+
+	t.Run("cyclic chains", func(t *testing.T) {
+		tests := []struct {
+			name string
+			make func(a, b []*ChainNode)
+		}{
+			{
+				name: "jump",
+				make: func(a, b []*ChainNode) {
+					a[0] = &ChainNode{RE: &ActionJump{To: b}}
+					b[0] = &ChainNode{RE: &ActionJump{To: a}}
+				},
+			},
+			{
+				name: "goto",
+				make: func(a, b []*ChainNode) {
+					a[0] = &ChainNode{RE: ActionGoto{To: b}}
+					b[0] = &ChainNode{RE: ActionGoto{To: a}}
+				},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				chainA := make([]*ChainNode, 1)
+				chainB := make([]*ChainNode, 1)
+				tt.make(chainA, chainB)
+				s := &Sequence{chain: chainA, maxJumpDepth: 3}
+				err := s.Exec(context.Background(), newContext())
+				if !errors.Is(err, ErrJumpDepthExceeded) {
+					t.Fatalf("error = %v, want ErrJumpDepthExceeded", err)
+				}
+			})
+		}
+	})
+
+	t.Run("return unwinds depth", func(t *testing.T) {
+		var ran int
+		target := []*ChainNode{{RE: ActionReturn{}}}
+		chain := []*ChainNode{
+			{RE: &ActionJump{To: target}},
+			{RE: &ActionJump{To: target}},
+			{E: ExecutableFunc(func(ctx context.Context, qCtx *query_context.Context) error {
+				ran++
+				return nil
+			})},
+		}
+		s := &Sequence{chain: chain, maxJumpDepth: 1}
+		if err := s.Exec(context.Background(), newContext()); err != nil {
+			t.Fatalf("repeated jump after return error = %v", err)
+		}
+		if ran != 1 {
+			t.Fatalf("leaf ran %d times, want 1", ran)
+		}
+	})
+
+	t.Run("unset limit uses default", func(t *testing.T) {
+		chainA := make([]*ChainNode, 1)
+		chainB := make([]*ChainNode, 1)
+		chainA[0] = &ChainNode{RE: &ActionJump{To: chainB}}
+		chainB[0] = &ChainNode{RE: &ActionJump{To: chainA}}
+		s := &Sequence{chain: chainA}
+		err := s.Exec(context.Background(), newContext())
+		if !errors.Is(err, ErrJumpDepthExceeded) {
+			t.Fatalf("error = %v, want ErrJumpDepthExceeded", err)
+		}
+	})
+
+	t.Run("NewSequence uses manager limit", func(t *testing.T) {
+		m := coremain.NewTestMosdnsNeoWithPlugins(map[string]any{})
+		s, err := NewSequence(coremain.NewBP("test", m), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.maxJumpDepth != coremain.DefaultMaxJumpDepth {
+			t.Fatalf("maxJumpDepth = %d, want %d", s.maxJumpDepth, coremain.DefaultMaxJumpDepth)
+		}
+	})
+}

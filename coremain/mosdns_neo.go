@@ -44,13 +44,19 @@ type MosdnsNeo struct {
 	// Plugins
 	plugins map[string]any
 
-	httpMux    *chi.Mux
-	metricsReg *prometheus.Registry
-	sc         *safe_close.SafeClose
+	httpMux      *chi.Mux
+	metricsReg   *prometheus.Registry
+	sc           *safe_close.SafeClose
+	maxJumpDepth int
 }
 
 // NewMosdnsNeo initializes a mosdns-neo instance and its plugins.
 func NewMosdnsNeo(cfg *Config) (*MosdnsNeo, error) {
+	maxJumpDepth, err := resolveMaxJumpDepth(cfg.MaxJumpDepth)
+	if err != nil {
+		return nil, err
+	}
+
 	// Init logger.
 	lg, err := mlog.NewLogger(cfg.Log)
 	if err != nil {
@@ -58,11 +64,12 @@ func NewMosdnsNeo(cfg *Config) (*MosdnsNeo, error) {
 	}
 
 	m := &MosdnsNeo{
-		logger:     lg,
-		plugins:    make(map[string]any),
-		httpMux:    chi.NewRouter(),
-		metricsReg: newMetricsReg(),
-		sc:         safe_close.NewSafeClose(),
+		logger:       lg,
+		plugins:      make(map[string]any),
+		httpMux:      chi.NewRouter(),
+		metricsReg:   newMetricsReg(),
+		sc:           safe_close.NewSafeClose(),
+		maxJumpDepth: maxJumpDepth,
 	}
 	// This must be called after m.httpMux and m.metricsReg been set.
 	m.initHttpMux()
@@ -146,12 +153,22 @@ func wrapAPIAccess(next http.Handler, allowPublic bool) http.Handler {
 // NewTestMosdnsNeoWithPlugins returns a mosdns-neo instance for testing.
 func NewTestMosdnsNeoWithPlugins(p map[string]any) *MosdnsNeo {
 	return &MosdnsNeo{
-		logger:     mlog.Nop(),
-		httpMux:    chi.NewRouter(),
-		plugins:    p,
-		metricsReg: newMetricsReg(),
-		sc:         safe_close.NewSafeClose(),
+		logger:       mlog.Nop(),
+		httpMux:      chi.NewRouter(),
+		plugins:      p,
+		metricsReg:   newMetricsReg(),
+		sc:           safe_close.NewSafeClose(),
+		maxJumpDepth: DefaultMaxJumpDepth,
 	}
+}
+
+// MaxJumpDepth returns the maximum nested jump/goto depth for one top-level
+// sequence execution.
+func (m *MosdnsNeo) MaxJumpDepth() int {
+	if m == nil || m.maxJumpDepth <= 0 {
+		return DefaultMaxJumpDepth
+	}
+	return m.maxJumpDepth
 }
 
 func (m *MosdnsNeo) GetSafeClose() *safe_close.SafeClose {
