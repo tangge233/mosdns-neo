@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"strings"
 
 	"go.uber.org/zap"
 )
@@ -14,3 +15,9 @@ var (
 var (
 	nopLogger = zap.NewNop()
 )
+
+// normalizeServerName canonicalizes a TLS SNI server name for DNS policy
+// matching. DNS names are case-insensitive (RFC 4343).
+func normalizeServerName(s string) string {
+	return strings.ToLower(s)
+}

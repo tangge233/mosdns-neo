@@ -78,6 +78,14 @@ func QuickSetupFromStr(s string) (sequence.Matcher, error) {
 	op := sf[1]
 	args := sf[2:]
 
+	// DNS server names are case-insensitive. Normalize literal operands too so
+	// configurations written in mixed case behave consistently.
+	if srcStrName == "server_name" && op != "regexp" {
+		for i := range args {
+			args[i] = strings.ToLower(args[i])
+		}
+	}
+
 	var sm StringMatcher
 	switch op {
 	case "zl":
@@ -180,5 +188,5 @@ func getUrlPath(qCtx *query_context.Context) string {
 }
 
 func getServerName(qCtx *query_context.Context) string {
-	return qCtx.ServerMeta.ServerName
+	return strings.ToLower(qCtx.ServerMeta.ServerName)
 }

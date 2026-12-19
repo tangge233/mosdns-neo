@@ -91,7 +91,7 @@ func ServeTCP(l net.Listener, h Handler, opts TCPServerOpts) error {
 				// Try to get server name from tls conn.
 				var serverName string
 				if tlsConn, ok := c.(*tls.Conn); ok {
-					serverName = tlsConn.ConnectionState().ServerName
+					serverName = normalizeServerName(tlsConn.ConnectionState().ServerName)
 				}
 
 				// handle query

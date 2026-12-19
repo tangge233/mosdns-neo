@@ -106,7 +106,7 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 					}
 					queryMeta := QueryMeta{
 						ClientAddr: clientAddr,
-						ServerName: c.ConnectionState().TLS.ServerName,
+						ServerName: normalizeServerName(c.ConnectionState().TLS.ServerName),
 					}
 
 					resp := h.Handle(connCtx, req, queryMeta, pool.PackTCPBuffer)

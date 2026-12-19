@@ -66,3 +66,31 @@ func TestMatcher_Match(t *testing.T) {
 	doTest("$STRING_EXP_TEST_NOT_EXIST eq 123 abc def", false)
 	doTest("$STRING_EXP_TEST_NOT_EXIST zl", true)
 }
+
+func TestMatcher_ServerNameCaseInsensitive(t *testing.T) {
+	qCtx := query_context.NewContext(new(dns.Msg))
+	qCtx.ServerMeta = query_context.ServerMeta{ServerName: "EXAMPLE.ORG"}
+
+	for _, tc := range []struct {
+		expr string
+		want bool
+	}{
+		{"server_name eq example.org", true},
+		{"server_name eq EXAMPLE.ORG", true},
+		{"server_name prefix example.", true},
+		{"server_name suffix .org", true},
+		{"server_name contains example", true},
+	} {
+		m, err := QuickSetupFromStr(tc.expr)
+		if err != nil {
+			t.Fatalf("QuickSetupFromStr(%q): %v", tc.expr, err)
+		}
+		got, err := m.Match(context.Background(), qCtx)
+		if err != nil {
+			t.Fatalf("Match(%q): %v", tc.expr, err)
+		}
+		if got != tc.want {
+			t.Fatalf("Match(%q) = %v, want %v", tc.expr, got, tc.want)
+		}
+	}
+}
