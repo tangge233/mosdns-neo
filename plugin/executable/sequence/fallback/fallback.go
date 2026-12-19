@@ -29,7 +29,6 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
-	"github.com/miekg/dns"
 	"go.uber.org/zap"
 )
 
@@ -108,29 +107,30 @@ func (f *fallback) Exec(ctx context.Context, qCtx *query_context.Context) error 
 }
 
 func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) error {
-	respChan := make(chan *dns.Msg, 2) // resp could be nil.
+	// Each branch works on an isolated copy. The winning branch must transfer
+	// its complete context back so query/response EDNS state (e.g. ECS) is not
+	// lost at the fallback boundary.
+	winChan := make(chan *query_context.Context, 2)
 	primFailed := make(chan struct{})
 	primDone := make(chan struct{})
 
 	// primary goroutine.
 	qCtxP := qCtx.Copy()
 	go func() {
-		qCtx := qCtxP
 		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
 		defer cancel()
-		err := f.primary.Exec(ctx, qCtx)
+		err := f.primary.Exec(ctx, qCtxP)
 		if err != nil {
-			f.logger.Warn("primary error", qCtx.InfoField(), zap.Error(err))
+			f.logger.Warn("primary error", qCtxP.InfoField(), zap.Error(err))
 		}
 
-		r := qCtx.R()
-		if err != nil || r == nil {
+		if err != nil || qCtxP.R() == nil {
 			close(primFailed)
-			respChan <- nil
-		} else {
-			close(primDone)
-			respChan <- r
+			winChan <- nil
+			return
 		}
+		close(primDone)
+		winChan <- qCtxP
 	}()
 
 	// Secondary goroutine.
@@ -147,19 +147,21 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 			}
 		}
 
-		qCtx := qCtxS
 		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
 		defer cancel()
-		err := f.secondary.Exec(ctx, qCtx)
+		err := f.secondary.Exec(ctx, qCtxS)
 		if err != nil {
-			f.logger.Warn("secondary error", qCtx.InfoField(), zap.Error(err))
-			respChan <- nil
+			f.logger.Warn("secondary error", qCtxS.InfoField(), zap.Error(err))
+			winChan <- nil
+			return
+		}
+		if qCtxS.R() == nil {
+			winChan <- nil
 			return
 		}
 
-		r := qCtx.R()
 		// always standby is enabled. Wait until secondary resp is needed.
-		if f.alwaysStandby && r != nil {
+		if f.alwaysStandby {
 			select {
 			case <-ctx.Done():
 			case <-primDone:
@@ -167,18 +169,18 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 			case <-timer.C: // or timed out.
 			}
 		}
-		respChan <- r
+		winChan <- qCtxS
 	}()
 
 	for i := 0; i < 2; i++ {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case r := <-respChan:
-			if r == nil { // One of goroutines finished but failed.
+		case winner := <-winChan:
+			if winner == nil { // One of goroutines finished but failed.
 				continue
 			}
-			qCtx.SetResponse(r)
+			winner.CopyTo(qCtx)
 			return nil
 		}
 	}
