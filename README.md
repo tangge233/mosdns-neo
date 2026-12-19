@@ -63,15 +63,6 @@ mosdns-neo probe conn-reuse tcp://127.0.0.1
 
 更多命令行、配置与插件用法详见 [使用文档](docs/usage/index.md)。
 
-## 功能
-
-- 多协议服务端：UDP、TCP、DoT、DoH（HTTP/1.1 + HTTP/2）、DoQ
-- 多协议上游：UDP（TC 回退 TCP）、TCP、DoT、DoH、DoH3、DoQ
-- 上游选择：random / serial / parallel / weighted，支持 QPS 限流、bootstrap、SOCKS5
-- 规则链：`sequence`、域名/IP 分流、缓存、ECS、fallback、双栈优选、限速、hosts、redirect、静态 zone 应答
-- Linux 集成：ipset / nftset、`SO_MARK`、`SO_BINDTODEVICE`
-- 运维能力：Prometheus 指标、pprof、缓存 dump/load、系统服务管理
-
 ## 致谢
 
 感谢 [IrineSistiana](https://github.com/IrineSistiana) 及 [mosdns](https://github.com/IrineSistiana/mosdns) 项目。mosdns-neo 的架构、插件接口与大量实现源自上游 mosdns，在此向原作者和所有贡献者致谢。
