@@ -32,7 +32,6 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/IrineSistiana/mosdns/v5/plugin/server/server_utils"
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
 )
 
 const PluginType = "http_server"
@@ -102,19 +101,20 @@ func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
 	}
 	bp.L().Info("http server started", zap.Stringer("addr", l.Addr()))
 
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
 	hs := &http.Server{
 		Handler:        mux,
 		ReadTimeout:    time.Second,
 		IdleTimeout:    time.Duration(args.IdleTimeout) * time.Second,
 		MaxHeaderBytes: 512,
-	}
-	if err := http2.ConfigureServer(hs, &http2.Server{
-		MaxReadFrameSize:             16 * 1024,
-		IdleTimeout:                  time.Duration(args.IdleTimeout) * time.Second,
-		MaxUploadBufferPerConnection: 65535,
-		MaxUploadBufferPerStream:     65535,
-	}); err != nil {
-		return nil, fmt.Errorf("failed to setup http2 server, %w", err)
+		Protocols:      protocols,
+		HTTP2: &http.HTTP2Config{
+			MaxReadFrameSize:              16 * 1024,
+			MaxReceiveBufferPerConnection: 64 * 1024,
+			MaxReceiveBufferPerStream:     65535,
+		},
 	}
 
 	go func() {

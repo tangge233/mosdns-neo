@@ -42,7 +42,6 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
 	"golang.org/x/net/proxy"
 )
 
@@ -459,29 +458,30 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to init tcp dialer, %w", err)
 			}
+			protocols := new(http.Protocols)
+			protocols.SetHTTP1(true)
+			protocols.SetHTTP2(true)
 			t1 := &http.Transport{
 				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) { // overwrite server addr
 					c, err := tcpDialer(ctx)
 					c = wrapConn(c, opt.EventObserver)
 					return c, err
 				},
-				TLSClientConfig:     opt.TLSConfig,
-				TLSHandshakeTimeout: tlsHandshakeTimeout,
-				IdleConnTimeout:     idleConnTimeout,
+				TLSClientConfig:        opt.TLSConfig,
+				TLSHandshakeTimeout:    tlsHandshakeTimeout,
+				IdleConnTimeout:        idleConnTimeout,
+				Protocols:              protocols,
+				MaxResponseHeaderBytes: 4 * 1024,
+				HTTP2: &http.HTTP2Config{
+					MaxReadFrameSize: 16 * 1024,
+					SendPingTimeout:  time.Second * 30,
+					PingTimeout:      time.Second * 5,
+				},
 
 				// Following opts are for http/1 only.
 				// MaxConnsPerHost:     2,
 				// MaxIdleConnsPerHost: 2,
 			}
-
-			t2, err := http2.ConfigureTransports(t1)
-			if err != nil {
-				return nil, fmt.Errorf("failed to upgrade http2 support, %w", err)
-			}
-			t2.MaxHeaderListSize = 4 * 1024
-			t2.MaxReadFrameSize = 16 * 1024
-			t2.ReadIdleTimeout = time.Second * 30
-			t2.PingTimeout = time.Second * 5
 			t = t1
 		}
 
