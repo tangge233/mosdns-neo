@@ -314,7 +314,10 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 				TargetConns: udpPipelineTargetConns,
 				Logger:      opt.Logger,
 			}),
-			t: transport.NewReuseConnTransport(transport.ReuseConnOpts{DialContext: dialTcpNetConn}),
+			t: transport.NewReuseConnTransport(transport.ReuseConnOpts{
+				DialContext: dialTcpNetConn,
+				IdleTimeout: opt.IdleTimeout,
+			}),
 		}, nil
 	case "tcp":
 		const defaultPort = 53
@@ -402,7 +405,10 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 				Logger:                         opt.Logger,
 			}), nil
 		}
-		return transport.NewReuseConnTransport(transport.ReuseConnOpts{DialContext: dialNetConn}), nil
+		return transport.NewReuseConnTransport(transport.ReuseConnOpts{
+			DialContext: dialNetConn,
+			IdleTimeout: opt.IdleTimeout,
+		}), nil
 	case "https":
 		const defaultPort = 443
 

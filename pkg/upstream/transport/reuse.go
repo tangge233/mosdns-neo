@@ -36,6 +36,8 @@ const (
 	reuseConnQueryTimeout = time.Second * 6
 )
 
+var errReusableConnIdleExpired = errors.New("reusable connection has been idle too long")
+
 // ReuseConnTransport is for old tcp protocol. (no pipelining)
 type ReuseConnTransport struct {
 	dialFunc    func(ctx context.Context) (NetConn, error)
@@ -175,23 +177,39 @@ func (t *ReuseConnTransport) setIdle(c *reusableConn) {
 		return
 	}
 	if _, ok := t.conns[c]; ok {
+		c.idleSince = time.Now()
 		t.idleConns[c] = struct{}{}
 	}
 }
 
 // getIdleConn returns a *reusableConn from conn pool, or nil if no conn
-// is idle.
+// is idle. Entries whose idle deadline has already elapsed are evicted and
+// closed instead of being handed to a new query.
 // The caller must call releaseReusableConn to release the reusableConn.
 func (t *ReuseConnTransport) getIdleConn() (*reusableConn, error) {
 	t.m.Lock()
-	defer t.m.Unlock()
 	if t.closed {
+		t.m.Unlock()
 		return nil, ErrClosedTransport
 	}
-
+	now := time.Now()
+	var expired []*reusableConn
 	for c := range t.idleConns {
 		delete(t.idleConns, c)
+		if !c.idleSince.IsZero() && t.idleTimeout > 0 && now.Sub(c.idleSince) >= t.idleTimeout {
+			expired = append(expired, c)
+			continue
+		}
+		c.idleSince = time.Time{}
+		t.m.Unlock()
+		for _, e := range expired {
+			e.closeWithErr(errReusableConnIdleExpired)
+		}
 		return c, nil
+	}
+	t.m.Unlock()
+	for _, e := range expired {
+		e.closeWithErr(errReusableConnIdleExpired)
 	}
 	return nil, nil
 }
@@ -219,6 +237,7 @@ type reusableConn struct {
 	t *ReuseConnTransport
 
 	m           sync.Mutex
+	idleSince   time.Time
 	waitingResp chan *[]byte
 
 	closeOnce   sync.Once
