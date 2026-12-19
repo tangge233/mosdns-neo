@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
@@ -239,11 +240,20 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		return nil, errors.New("no upstream to exchange")
 	}
 
-	queryPayload, err := pool.PackBuffer(qCtx.Q())
+	q := qCtx.Q()
+	queryPayload, err := pool.PackBuffer(q)
 	if err != nil {
 		return nil, err
 	}
 	defer pool.ReleaseBuf(queryPayload)
+
+	question := qCtx.QQuestion()
+	// Compare against the wire-format QNAME so rewritten/escaped labels match.
+	question.Name, _, err = dns.UnpackDomainName(*queryPayload, dnsutils.DnsHeaderLen)
+	if err != nil {
+		return nil, err
+	}
+	opcode, wantID, uqid := q.Opcode, q.Id, qCtx.Id()
 
 	concurrent := f.args.Concurrent
 	if concurrent <= 0 {
@@ -258,6 +268,12 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		err error
 	}
 
+	// Derive all per-upstream contexts from the caller context and cancel losers
+	// as soon as a result is returned. A single upstream failure only affects
+	// its own goroutine.
+	exchangeCtx, cancelExchange := context.WithCancel(ctx)
+	defer cancelExchange()
+
 	resChan := make(chan res)
 	done := make(chan struct{})
 	defer close(done)
@@ -266,14 +282,28 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	for i := 0; i < concurrent; i++ {
 		u := us[(r+i)%len(us)]
 		qc := copyPayload(queryPayload)
-		go func(uqid uint32, question dns.Question) {
+		go func() {
 			defer pool.ReleaseBuf(qc)
-			// Give each upstream a fixed timeout to finish the query.
-			upstreamCtx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+			upstreamCtx, cancel := context.WithTimeout(exchangeCtx, queryTimeout)
 			defer cancel()
 
 			var r *dns.Msg
 			respPayload, err := u.ExchangeContext(upstreamCtx, *qc)
+			if err == nil {
+				if respPayload == nil {
+					err = errors.New("upstream returned nil response")
+				} else {
+					r = new(dns.Msg)
+					err = r.Unpack(*respPayload)
+					pool.ReleaseBuf(respPayload)
+					if err == nil {
+						err = validateResponse(r, opcode, question, wantID)
+					}
+					if err != nil {
+						r = nil
+					}
+				}
+			}
 			if err != nil {
 				f.logger.Warn(
 					"upstream error",
@@ -284,26 +314,19 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 					zap.String("upstream", u.name()),
 					zap.Error(err),
 				)
-			} else {
-				r = new(dns.Msg)
-				err = r.Unpack(*respPayload)
-				pool.ReleaseBuf(respPayload)
-				if err != nil {
-					r = nil
-				}
 			}
 			select {
 			case resChan <- res{r: r, err: err}:
 			case <-done:
 			}
-		}(qCtx.Id(), qCtx.QQuestion())
+		}()
 	}
 
 	for i := 0; i < concurrent; i++ {
 		select {
 		case res := <-resChan:
 			r, err := res.r, res.err
-			if err != nil {
+			if err != nil || r == nil {
 				continue
 			}
 
@@ -317,6 +340,32 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		}
 	}
 	return nil, errors.New("all upstream servers failed")
+}
+
+func validateResponse(r *dns.Msg, opcode int, question dns.Question, wantID uint16) error {
+	switch {
+	case r == nil:
+		return errors.New("invalid upstream response: nil message")
+	case !r.Response:
+		return errors.New("invalid upstream response: QR bit is not set")
+	case r.Id != wantID:
+		return errors.New("invalid upstream response: transaction ID mismatch")
+	case r.Opcode != opcode:
+		return errors.New("invalid upstream response: opcode mismatch")
+	case len(r.Question) != 1:
+		return errors.New("invalid upstream response: expected one question")
+	}
+
+	got := r.Question[0]
+	switch {
+	case dns.CanonicalName(got.Name) != dns.CanonicalName(question.Name):
+		return errors.New("invalid upstream response: question name mismatch")
+	case got.Qtype != question.Qtype:
+		return errors.New("invalid upstream response: question type mismatch")
+	case got.Qclass != question.Qclass:
+		return errors.New("invalid upstream response: question class mismatch")
+	}
+	return nil
 }
 
 func quickSetup(bq sequence.BQ, s string) (any, error) {
