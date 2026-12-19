@@ -20,12 +20,13 @@
 package cache
 
 import (
+	"encoding/binary"
 	"hash/maphash"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
-	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/miekg/dns"
 	"golang.org/x/exp/constraints"
 )
@@ -34,44 +35,52 @@ type key string
 
 var seed = maphash.MakeSeed()
 
+const cacheKeyVersion = 1
+
 func (k key) Sum() uint64 {
 	return maphash.String(seed, string(k))
 }
 
-// getMsgKey returns a string key for the query msg, or an empty
-// string if query should not be cached.
-func getMsgKey(q *dns.Msg) string {
-	if q.Response || q.Opcode != dns.OpcodeQuery || len(q.Question) != 1 {
+// getMsgKey returns a key for the effective upstream query at this cache
+// position. It returns an empty string if the query should not be cached.
+//
+// The packed wire query contains the question, flags, and EDNS options added
+// by plugins before the cache (including ECS). ClientOpt is included separately
+// because query_context keeps the client's original OPT outside Q(), and later
+// plugins may still need its DO bit/options. This prevents collisions between
+// otherwise identical queries with different EDNS requirements.
+func getMsgKey(qCtx *query_context.Context) string {
+	q := qCtx.Q()
+	if q == nil || q.Response || q.Opcode != dns.OpcodeQuery || len(q.Question) != 1 {
 		return ""
 	}
 
-	const (
-		adBit = 1 << iota
-		cdBit
-		doBit
-	)
+	keyQuery := q.Copy()
+	keyQuery.Id = 0
+	keyQuery.Compress = false
+	queryWire, err := keyQuery.Pack()
+	if err != nil {
+		return ""
+	}
 
-	question := q.Question[0]
-	buf := make([]byte, 1+2+1+len(question.Name)) // bits + qtype + qname length + qname
-	b := byte(0)
-	// RFC 6840 5.7: The AD bit in a query as a signal
-	// indicating that the requester understands and is interested in the
-	// value of the AD bit in the response.
-	if q.AuthenticatedData {
-		b = b | adBit
+	var clientOptWire []byte
+	if clientOpt := qCtx.ClientOpt(); clientOpt != nil {
+		m := &dns.Msg{Extra: []dns.RR{dns.Copy(clientOpt)}}
+		clientOptWire, err = m.Pack()
+		if err != nil {
+			return ""
+		}
 	}
-	if q.CheckingDisabled {
-		b = b | cdBit
-	}
-	if opt := q.IsEdns0(); opt != nil && opt.Do() {
-		b = b | doBit
-	}
-	buf[0] = b
-	buf[1] = byte(question.Qtype << 8)
-	buf[2] = byte(question.Qtype)
-	buf[3] = byte(len(question.Name))
-	copy(buf[4:], question.Name)
-	return utils.BytesToStringUnsafe(buf)
+
+	buf := make([]byte, 1+4+len(queryWire)+4+len(clientOptWire))
+	buf[0] = cacheKeyVersion
+	binary.BigEndian.PutUint32(buf[1:], uint32(len(queryWire)))
+	offset := 5
+	offset += copy(buf[offset:], queryWire)
+	binary.BigEndian.PutUint32(buf[offset:], uint32(len(clientOptWire)))
+	offset += 4
+	copy(buf[offset:], clientOptWire)
+	return string(buf)
 }
 
 type item struct {
@@ -129,6 +138,23 @@ func min[T constraints.Ordered](a, b T) T {
 	return b
 }
 
+// copyRespForCache copies a response without its OPT, then appends the
+// upstream OPT as the final OPT record. On a cache hit Context.SetResponse
+// moves it back to UpstreamOpt so response-side EDNS plugins can run normally.
+func copyRespForCache(m *dns.Msg, upstreamOpt *dns.OPT) *dns.Msg {
+	if m == nil {
+		return nil
+	}
+	m2 := copyNoOpt(m)
+	if upstreamOpt == nil {
+		upstreamOpt = m.IsEdns0()
+	}
+	if upstreamOpt != nil {
+		m2.Extra = append(m2.Extra, dns.Copy(upstreamOpt))
+	}
+	return m2
+}
+
 // getRespFromCache returns the cached response from cache.
 // The ttl of returned msg will be changed properly.
 // Returned bool indicates whether this response is hit by lazy cache.
@@ -163,8 +189,8 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 
 // saveRespToCache saves r to cache backend. It returns false if r
 // should not be cached and was skipped.
-func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item], lazyCacheTtl int) bool {
-	if r.Truncated != false {
+func saveRespToCache(msgKey string, r *dns.Msg, upstreamOpt *dns.OPT, backend *cache.Cache[key, *item], lazyCacheTtl int) bool {
+	if r.Truncated {
 		return false
 	}
 
@@ -198,7 +224,7 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 
 	now := time.Now()
 	v := &item{
-		resp:           copyNoOpt(r),
+		resp:           copyRespForCache(r, upstreamOpt),
 		storedTime:     now,
 		expirationTime: now.Add(msgTtl),
 	}

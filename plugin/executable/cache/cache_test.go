@@ -21,10 +21,13 @@ package cache
 
 import (
 	"bytes"
-	"github.com/miekg/dns"
+	"net"
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/miekg/dns"
 )
 
 func Test_cachePlugin_Dump(t *testing.T) {
@@ -58,5 +61,84 @@ func Test_cachePlugin_Dump(t *testing.T) {
 
 	if enw != enr {
 		t.Fatalf("read err, wrote %d entries, read %d", enw, enr)
+	}
+}
+
+func newCacheTestContext(do bool, clientECS, effectiveECS string) *query_context.Context {
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	q.SetEdns0(1232, do)
+	if clientECS != "" {
+		q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_SUBNET{
+			Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24,
+			Address: net.ParseIP(clientECS).To4(),
+		})
+	}
+	ctx := query_context.NewContext(q)
+	if effectiveECS != "" {
+		ctx.QOpt().Option = append(ctx.QOpt().Option, &dns.EDNS0_SUBNET{
+			Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24,
+			Address: net.ParseIP(effectiveECS).To4(),
+		})
+	}
+	return ctx
+}
+
+func TestGetMsgKey_EDNSIsolation(t *testing.T) {
+	keys := map[string]string{
+		"plain":           getMsgKey(newCacheTestContext(false, "", "")),
+		"do":              getMsgKey(newCacheTestContext(true, "", "")),
+		"client ECS":      getMsgKey(newCacheTestContext(false, "192.0.2.1", "")),
+		"effective ECS 1": getMsgKey(newCacheTestContext(false, "", "198.51.100.1")),
+		"effective ECS 2": getMsgKey(newCacheTestContext(false, "", "198.51.101.1")),
+	}
+	seen := make(map[string]string)
+	for name, k := range keys {
+		if k == "" {
+			t.Fatalf("%s produced an empty cache key", name)
+		}
+		if prev, ok := seen[k]; ok {
+			t.Fatalf("%s and %s share cache key", prev, name)
+		}
+		seen[k] = name
+	}
+}
+
+func TestCachedResponseRestoresUpstreamOPT(t *testing.T) {
+	c := NewCache(&Args{Size: 16}, Opts{})
+	defer c.Close()
+
+	resp := new(dns.Msg)
+	resp.SetQuestion("example.com.", dns.TypeA)
+	resp.Answer = []dns.RR{&dns.A{
+		Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.ParseIP("192.0.2.1").To4(),
+	}}
+	upstreamOpt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+	ack := &dns.EDNS0_SUBNET{
+		Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, SourceScope: 24,
+		Address: net.ParseIP("192.0.2.0").To4(),
+	}
+	upstreamOpt.Option = []dns.EDNS0{ack}
+
+	if !saveRespToCache("test-key", resp, upstreamOpt, c.backend, 0) {
+		t.Fatal("response was not cached")
+	}
+	got, lazy := getRespFromCache("test-key", c.backend, false, 0)
+	if lazy || got == nil {
+		t.Fatal("cached response was not returned")
+	}
+	gotOpt := got.IsEdns0()
+	if gotOpt == nil || len(gotOpt.Option) != 1 {
+		t.Fatalf("cached response OPT = %v, want upstream OPT preserved", gotOpt)
+	}
+	if gotOpt.Option[0].String() != ack.String() {
+		t.Fatalf("cached OPT option = %s, want %s", gotOpt.Option[0], ack)
+	}
+
+	ctx := query_context.NewContext(new(dns.Msg))
+	ctx.SetResponse(got)
+	if ctx.UpstreamOpt() == nil || len(ctx.UpstreamOpt().Option) != 1 {
+		t.Fatalf("UpstreamOpt = %v, want restored OPT", ctx.UpstreamOpt())
 	}
 }
