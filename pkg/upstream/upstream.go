@@ -129,6 +129,8 @@ type Opt struct {
 // Helper protocol:
 //   - tcp+pipeline/tls+pipeline: Automatically set opt.EnablePipeline to true.
 //   - h3: Automatically set opt.EnableHTTP3 to true.
+const defaultUDPPort = 53
+
 func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 	if opt.Logger == nil {
 		opt.Logger = mlog.Nop()
@@ -137,8 +139,14 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 		opt.EventObserver = nopEO{}
 	}
 
-	// parse protocol and server addr
-	if !strings.Contains(addr, "://") {
+	// parse protocol and server addr. A bare IPv6 literal cannot be passed as
+	// a URL authority without brackets, so canonicalize it first.
+	if ip, err := netip.ParseAddr(addr); err == nil && ip.Is6() {
+		addr = (&url.URL{
+			Scheme: "udp",
+			Host:   net.JoinHostPort(ip.String(), strconv.Itoa(defaultUDPPort)),
+		}).String()
+	} else if !strings.Contains(addr, "://") {
 		addr = "udp://" + addr
 	}
 	addrURL, err := url.Parse(addr)
@@ -156,10 +164,6 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 		opt.EnableHTTP3 = true
 	}
 
-	// If host is a ipv6 without port, it will be in []. This will cause err when
-	// split and join address and port. Try to remove brackets now.
-	addrUrlHost := tryTrimIpv6Brackets(addrURL.Host)
-
 	dialer := &net.Dialer{
 		Control: getSocketControlFunc(socketOpts{
 			so_mark:        opt.SoMark,
@@ -176,7 +180,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 	}
 
 	newUdpAddrResolveFunc := func(defaultPort uint16) (func(ctx context.Context) (*net.UDPAddr, error), error) {
-		host, port, err := parseDialAddr(addrUrlHost, opt.DialAddr, defaultPort)
+		host, port, err := parseDialAddr(addrURL.Host, opt.DialAddr, defaultPort)
 		if err != nil {
 			return nil, err
 		}
@@ -212,7 +216,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 	}
 
 	newTcpDialer := func(dialAddrMustBeIp bool, defaultPort uint16) (func(ctx context.Context) (net.Conn, error), error) {
-		host, port, err := parseDialAddr(addrUrlHost, opt.DialAddr, defaultPort)
+		host, port, err := parseDialAddr(addrURL.Host, opt.DialAddr, defaultPort)
 		if err != nil {
 			return nil, err
 		}
@@ -276,7 +280,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 	case "", "udp":
 		const defaultPort = 53
 		const maxConcurrentQueryPreConn = 4096 // Protocol limit is 65535.
-		host, port, err := parseDialAddr(addrUrlHost, opt.DialAddr, defaultPort)
+		host, port, err := parseDialAddr(addrURL.Host, opt.DialAddr, defaultPort)
 		if err != nil {
 			return nil, err
 		}
@@ -364,7 +368,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			tlsConfig = new(tls.Config)
 		}
 		if len(tlsConfig.ServerName) == 0 {
-			tlsConfig.ServerName = tryRemovePort(addrUrlHost)
+			tlsConfig.ServerName = tryExtractHost(addrURL.Host)
 		}
 
 		tcpDialer, err := newTcpDialer(false, defaultPort)
@@ -497,7 +501,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			tlsConfig = new(tls.Config)
 		}
 		if len(tlsConfig.ServerName) == 0 {
-			tlsConfig.ServerName = tryRemovePort(addrUrlHost)
+			tlsConfig.ServerName = tryExtractHost(addrURL.Host)
 		}
 		tlsConfig.NextProtos = []string{"doq"}
 

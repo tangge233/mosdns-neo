@@ -297,6 +297,25 @@ func testUpstream(u Upstream) error {
 	return nil
 }
 
+func TestNewUpstreamBareIPv6(t *testing.T) {
+	for _, addr := range []string{
+		"2620:fe::fe",
+		"2620:fe::9",
+		"fe80::abcd%eth0",
+		"[2620:fe::fe]",
+		"udp://[2620:fe::fe]",
+		"tls://[::1]",
+	} {
+		t.Run(addr, func(t *testing.T) {
+			u, err := NewUpstream(addr, Opt{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer u.Close()
+		})
+	}
+}
+
 type vServer struct {
 	latency time.Duration
 	bigMsg  bool // with 1kb padding

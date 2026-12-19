@@ -50,28 +50,27 @@ func joinPort(host string, port uint16) string {
 	return net.JoinHostPort(host, strconv.Itoa(int(port)))
 }
 
-func tryRemovePort(s string) string {
-	host, _, err := net.SplitHostPort(s)
+func tryExtractHost(s string) string {
+	host, _, err := trySplitHostPort(s)
 	if err != nil {
 		return s
 	}
 	return host
 }
 
-// trySplitHostPort splits host and port.
-// If s has no port, it returns s,0,nil
+// trySplitHostPort splits host and port. If s has no port, it returns
+// host,0,nil. Bracketed IPv6 literals without a port are also accepted and
+// returned without brackets.
 func trySplitHostPort(s string) (string, uint16, error) {
-	var port uint16
 	host, portS, err := net.SplitHostPort(s)
 	if err == nil {
 		n, err := strconv.ParseUint(portS, 10, 16)
 		if err != nil {
 			return "", 0, fmt.Errorf("invalid port, %w", err)
 		}
-		port = uint16(n)
-		return host, port, nil
+		return tryTrimIpv6Brackets(host), uint16(n), nil
 	}
-	return s, 0, nil
+	return tryTrimIpv6Brackets(s), 0, nil
 }
 
 func parseBootstrapAp(s string) (netip.AddrPort, error) {
@@ -94,7 +93,7 @@ func tryTrimIpv6Brackets(s string) string {
 		return s
 	}
 	if s[0] == '[' && s[len(s)-1] == ']' {
-		return s[1 : len(s)-2]
+		return s[1 : len(s)-1]
 	}
 	return s
 }
