@@ -35,6 +35,7 @@ func Test_cachePlugin_Dump(t *testing.T) {
 
 	resp := new(dns.Msg)
 	resp.SetQuestion("test.", dns.TypeA)
+	resp.Response = true
 
 	now := time.Now()
 	hourLater := now.Add(time.Hour)
@@ -82,6 +83,35 @@ func newCacheTestContext(do bool, clientECS, effectiveECS string) *query_context
 		})
 	}
 	return ctx
+}
+
+func Test_cachePlugin_DumpPreservesStoredTime(t *testing.T) {
+	c := NewCache(&Args{Size: 1024}, Opts{})
+	resp := new(dns.Msg)
+	resp.SetQuestion("example.com.", dns.TypeA)
+	resp.Response = true
+	resp.Answer = []dns.RR{&dns.A{
+		Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
+		A:   net.ParseIP("192.0.2.1").To4(),
+	}}
+	now := time.Now()
+	c.backend.Store("k", &item{resp: resp, storedTime: now, expirationTime: now.Add(time.Hour)}, now.Add(time.Hour))
+
+	buf := new(bytes.Buffer)
+	if _, err := c.writeDump(buf); err != nil {
+		t.Fatal(err)
+	}
+	c.backend.Flush()
+	if _, err := c.readDump(buf); err != nil {
+		t.Fatal(err)
+	}
+	got, lazy := getRespFromCache("k", c.backend, false, 0)
+	if lazy || got == nil || len(got.Answer) != 1 {
+		t.Fatalf("restored cached response = %v (lazy=%v)", got, lazy)
+	}
+	if ttl := got.Answer[0].Header().Ttl; ttl < 3000 {
+		t.Fatalf("restored TTL = %d, want near 3600 (stored time must be preserved)", ttl)
+	}
 }
 
 func TestGetMsgKey_EDNSIsolation(t *testing.T) {

@@ -64,6 +64,10 @@ const (
 	dumpHeader             = "mosdns_neo_cache_v3"
 	dumpBlockSize          = 128
 	dumpMaximumBlockLength = 1 << 20 // 1M block. 8kb pre entry. Should be enough.
+	maxDumpUploadSize      = 128 << 20
+	maxDumpDecompressed    = 512 << 20
+	maxDumpEntries         = 1 << 20
+	maxDumpExpiration      = time.Hour * 24 * 365 * 10
 )
 
 var _ sequence.RecursiveExecutable = (*Cache)(nil)
@@ -77,6 +81,9 @@ type Args struct {
 
 func (a *Args) init() {
 	utils.SetDefaultUnsignNum(&a.Size, 1024)
+	if a.Size < 1024 {
+		a.Size = 1024
+	}
 	utils.SetDefaultUnsignNum(&a.DumpInterval, 600)
 }
 
@@ -88,6 +95,8 @@ type Cache struct {
 	lazyUpdateSF singleflight.Group
 	closeOnce    sync.Once
 	closeNotify  chan struct{}
+	dumpMu       sync.Mutex
+	dumpWG       sync.WaitGroup
 	updatedKey   atomic.Uint64
 
 	queryTotal   prometheus.Counter
@@ -242,11 +251,12 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 }
 
 func (c *Cache) Close() error {
-	if err := c.dumpCache(); err != nil {
-		c.logger.Error("failed to dump cache", zap.Error(err))
-	}
 	c.closeOnce.Do(func() {
 		close(c.closeNotify)
+		c.dumpWG.Wait()
+		if err := c.dumpCache(); err != nil {
+			c.logger.Error("failed to dump cache", zap.Error(err))
+		}
 	})
 	return c.backend.Close()
 }
@@ -273,7 +283,9 @@ func (c *Cache) startDumpLoop() {
 	if len(c.args.DumpFile) == 0 {
 		return
 	}
+	c.dumpWG.Add(1)
 	go func() {
+		defer c.dumpWG.Done()
 		ticker := time.NewTicker(time.Duration(c.args.DumpInterval) * time.Second)
 		defer ticker.Stop()
 		for {
@@ -300,6 +312,8 @@ func (c *Cache) dumpCache() error {
 	if len(c.args.DumpFile) == 0 {
 		return nil
 	}
+	c.dumpMu.Lock()
+	defer c.dumpMu.Unlock()
 
 	f, err := os.Create(c.args.DumpFile)
 	if err != nil {
@@ -317,7 +331,7 @@ func (c *Cache) dumpCache() error {
 
 func (c *Cache) Api() *chi.Mux {
 	r := chi.NewRouter()
-	r.Get("/flush", func(w http.ResponseWriter, req *http.Request) {
+	r.Post("/flush", func(w http.ResponseWriter, req *http.Request) {
 		c.backend.Flush()
 	})
 	r.Get("/dump", func(w http.ResponseWriter, req *http.Request) {
@@ -329,7 +343,13 @@ func (c *Cache) Api() *chi.Mux {
 		}
 	})
 	r.Post("/load_dump", func(w http.ResponseWriter, req *http.Request) {
+		req.Body = http.MaxBytesReader(w, req.Body, maxDumpUploadSize)
 		if _, err := c.readDump(req.Body); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -339,8 +359,33 @@ func (c *Cache) Api() *chi.Mux {
 }
 
 func (c *Cache) writeDump(w io.Writer) (int, error) {
-	en := 0
+	// Snapshot entries while holding the shard locks, then serialize outside
+	// the locks so a slow client or disk cannot stall cache operations.
+	type snapshotEntry struct {
+		k         string
+		resp      *dns.Msg
+		cacheExp  time.Time
+		msgExp    time.Time
+		msgStored time.Time
+	}
+	var entries []snapshotEntry
+	now := time.Now()
+	if err := c.backend.Range(func(k key, v *item, cacheExpirationTime time.Time) error {
+		if !cacheExpirationTime.Before(now) {
+			entries = append(entries, snapshotEntry{
+				k:         string(k),
+				resp:      v.resp,
+				cacheExp:  cacheExpirationTime,
+				msgExp:    v.expirationTime,
+				msgStored: v.storedTime,
+			})
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
 
+	en := 0
 	gw, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
 	gw.Name = dumpHeader
 
@@ -367,31 +412,23 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 		return nil
 	}
 
-	now := time.Now()
-	rangeFunc := func(k key, v *item, cacheExpirationTime time.Time) error {
-		if cacheExpirationTime.Before(now) {
-			return nil
-		}
-		msg, err := v.resp.Pack()
+	for _, snap := range entries {
+		msg, err := snap.resp.Pack()
 		if err != nil {
-			return fmt.Errorf("failed to pack msg, %w", err)
+			return en, fmt.Errorf("failed to pack msg, %w", err)
 		}
-		e := &CachedEntry{
-			Key:                 []byte(k),
-			CacheExpirationTime: cacheExpirationTime.Unix(),
-			MsgExpirationTime:   v.expirationTime.Unix(),
+		block.Entries = append(block.Entries, &CachedEntry{
+			Key:                 []byte(snap.k),
+			CacheExpirationTime: snap.cacheExp.Unix(),
+			MsgExpirationTime:   snap.msgExp.Unix(),
+			MsgStoredTime:       snap.msgStored.Unix(),
 			Msg:                 msg,
-		}
-		block.Entries = append(block.Entries, e)
-
-		// Block is big enough for a write operation.
+		})
 		if len(block.Entries) >= dumpBlockSize {
-			return writeBlock()
+			if err := writeBlock(); err != nil {
+				return en, err
+			}
 		}
-		return nil
-	}
-	if err := c.backend.Range(rangeFunc); err != nil {
-		return en, err
 	}
 
 	if len(block.GetEntries()) > 0 {
@@ -410,17 +447,22 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 	if err != nil {
 		return en, fmt.Errorf("failed to read gzip header, %w", err)
 	}
+	defer gr.Close()
 	if gr.Name != dumpHeader {
 		return en, fmt.Errorf("invalid or old cache dump, header is %s, want %s", gr.Name, dumpHeader)
 	}
 
+	limited := &io.LimitedReader{R: gr, N: maxDumpDecompressed}
 	var errReadHeaderEOF = errors.New("")
 	readBlock := func() error {
 		h := pool.GetBuf(8)
 		defer pool.ReleaseBuf(h)
-		_, err := io.ReadFull(gr, *h)
+		_, err := io.ReadFull(limited, *h)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if limited.N <= 0 {
+					return fmt.Errorf("cache dump exceeds decompressed size limit")
+				}
 				return errReadHeaderEOF
 			}
 			return fmt.Errorf("failed to read block header, %w", err)
@@ -432,8 +474,11 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 
 		b := pool.GetBuf(int(u))
 		defer pool.ReleaseBuf(b)
-		_, err = io.ReadFull(gr, *b)
+		_, err = io.ReadFull(limited, *b)
 		if err != nil {
+			if errors.Is(err, io.EOF) && limited.N <= 0 {
+				return fmt.Errorf("cache dump exceeds decompressed size limit")
+			}
 			return fmt.Errorf("failed to read block data, %w", err)
 		}
 
@@ -442,14 +487,32 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 			return fmt.Errorf("failed to decode block data, %w", err)
 		}
 
+		if en+len(block.GetEntries()) > maxDumpEntries {
+			return fmt.Errorf("cache dump exceeds maximum entry count (%d)", maxDumpEntries)
+		}
 		en += len(block.GetEntries())
+		now := time.Now()
 		for _, entry := range block.GetEntries() {
 			cacheExpTime := time.Unix(entry.GetCacheExpirationTime(), 0)
 			msgExpTime := time.Unix(entry.GetMsgExpirationTime(), 0)
-			storedTime := time.Unix(entry.GetMsgStoredTime(), 0)
+			if cacheExpTime.After(now.Add(maxDumpExpiration)) || msgExpTime.After(now.Add(maxDumpExpiration)) {
+				return fmt.Errorf("invalid cache expiration time")
+			}
+			storedUnix := entry.GetMsgStoredTime()
+			var storedTime time.Time
+			if storedUnix > 0 {
+				storedTime = time.Unix(storedUnix, 0)
+			} else {
+				// Older dumps did not populate msg_stored_time. Avoid
+				// subtracting the epoch and clamping every TTL to 1 second.
+				storedTime = now
+			}
 			resp := new(dns.Msg)
 			if err := resp.Unpack(entry.GetMsg()); err != nil {
 				return fmt.Errorf("failed to decode dns msg, %w", err)
+			}
+			if !resp.Response {
+				return fmt.Errorf("invalid cached dns msg: QR bit is not set")
 			}
 
 			i := &item{
@@ -475,5 +538,5 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 	if err != nil {
 		return en, err
 	}
-	return en, gr.Close()
+	return en, nil
 }

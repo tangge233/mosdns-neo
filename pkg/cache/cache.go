@@ -53,7 +53,7 @@ type Opts struct {
 }
 
 func (opts *Opts) init() {
-	utils.SetDefaultNum(&opts.Size, 1024)
+	utils.SetDefaultUnsignNum(&opts.Size, 1024)
 	utils.SetDefaultNum(&opts.CleanerInterval, defaultCleanerInterval)
 }
 
