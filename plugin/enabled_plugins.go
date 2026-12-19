@@ -26,6 +26,7 @@ import (
 	_ "github.com/tangge233/mosdns-neo/plugin/data_provider/ip_set"
 
 	// matcher
+	_ "github.com/tangge233/mosdns-neo/plugin/matcher/client_ecs"
 	_ "github.com/tangge233/mosdns-neo/plugin/matcher/client_ip"
 	_ "github.com/tangge233/mosdns-neo/plugin/matcher/cname"
 	_ "github.com/tangge233/mosdns-neo/plugin/matcher/env"

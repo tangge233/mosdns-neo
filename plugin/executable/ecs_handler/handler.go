@@ -46,11 +46,12 @@ func init() {
 var _ sequence.RecursiveExecutable = (*ECSHandler)(nil)
 
 type Args struct {
-	Forward bool   `yaml:"forward"`
-	Send    bool   `yaml:"send"`
-	Preset  string `yaml:"preset"`
-	Mask4   int    `yaml:"mask4"`
-	Mask6   int    `yaml:"mask6"`
+	Forward  bool   `yaml:"forward"`
+	Send     bool   `yaml:"send"`
+	Preset   string `yaml:"preset"`
+	Override bool   `yaml:"override"`
+	Mask4    int    `yaml:"mask4"`
+	Mask6    int    `yaml:"mask6"`
 }
 
 type ECSHandler struct {
@@ -120,10 +121,15 @@ func (e *ECSHandler) Exec(ctx context.Context, qCtx *query_context.Context, next
 func (e *ECSHandler) addECS(qCtx *query_context.Context) (forwarded bool) {
 	queryOpt := qCtx.QOpt()
 	// Check if query already has an ecs.
+	hasECS := false
 	for _, o := range queryOpt.Option {
 		if o.Option() == dns.EDNS0SUBNET {
-			return false // skip it
+			hasECS = true
+			break
 		}
+	}
+	if hasECS && !e.args.Override {
+		return false // skip it
 	}
 	if qCtx.QQuestion().Qclass != dns.ClassINET {
 		// RFC 7871 5:
@@ -131,13 +137,33 @@ func (e *ECSHandler) addECS(qCtx *query_context.Context) (forwarded bool) {
 		return false
 	}
 
+	ecs, forwarded := e.newECS(qCtx)
+	if ecs == nil {
+		return false
+	}
+
+	if hasECS {
+		opts := queryOpt.Option[:0]
+		for _, o := range queryOpt.Option {
+			if o.Option() != dns.EDNS0SUBNET {
+				opts = append(opts, o)
+			}
+		}
+		queryOpt.Option = opts
+	}
+	queryOpt.Option = append(queryOpt.Option, ecs)
+	return forwarded
+}
+
+// newECS selects the candidate ECS to add to qCtx.Q().
+// forwarded is true only when the candidate is the client's original ECS.
+func (e *ECSHandler) newECS(qCtx *query_context.Context) (ecs dns.EDNS0, forwarded bool) {
 	if e.args.Forward {
 		clientOpt := qCtx.ClientOpt()
 		if clientOpt != nil {
 			for _, o := range clientOpt.Option {
 				if o.Option() == dns.EDNS0SUBNET {
-					queryOpt.Option = append(queryOpt.Option, o)
-					return true
+					return o, true
 				}
 			}
 		}
@@ -145,31 +171,23 @@ func (e *ECSHandler) addECS(qCtx *query_context.Context) (forwarded bool) {
 
 	if e.preset.IsValid() {
 		clientAddr := e.preset
-		var ecs *dns.EDNS0_SUBNET
 		if clientAddr.Is4() {
-			ecs = newSubnet(clientAddr.AsSlice(), uint8(e.args.Mask4), false)
-		} else {
-			ecs = newSubnet(clientAddr.AsSlice(), uint8(e.args.Mask6), true)
+			return newSubnet(clientAddr.AsSlice(), uint8(e.args.Mask4), false), false
 		}
-		queryOpt.Option = append(queryOpt.Option, ecs)
-		return false
+		return newSubnet(clientAddr.AsSlice(), uint8(e.args.Mask6), true), false
 	}
 
 	if e.args.Send {
 		clientAddr := qCtx.ServerMeta.ClientAddr
 		if clientAddr.IsValid() {
 			clientAddr = clientAddr.Unmap()
-			var ecs *dns.EDNS0_SUBNET
 			if clientAddr.Is4() {
-				ecs = newSubnet(clientAddr.AsSlice(), uint8(e.args.Mask4), false)
-			} else {
-				ecs = newSubnet(clientAddr.AsSlice(), uint8(e.args.Mask6), true)
+				return newSubnet(clientAddr.AsSlice(), uint8(e.args.Mask4), false), false
 			}
-			queryOpt.Option = append(queryOpt.Option, ecs)
-			return false
+			return newSubnet(clientAddr.AsSlice(), uint8(e.args.Mask6), true), false
 		}
 	}
-	return false
+	return nil, false
 }
 
 func newSubnet(ip net.IP, mask uint8, v6 bool) *dns.EDNS0_SUBNET {
