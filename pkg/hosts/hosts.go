@@ -114,6 +114,9 @@ func ParseIPs(s string) (string, *IPs, error) {
 	if len(f) == 0 {
 		return "", nil, errors.New("empty string")
 	}
+	if len(f) < 2 {
+		return "", nil, errors.New("hosts entry must contain at least one ip address")
+	}
 
 	pattern := f[0]
 	v := new(IPs)

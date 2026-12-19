@@ -106,11 +106,11 @@ func (n *labelNode[T]) getChild(key string) *labelNode[T] {
 
 func (n *labelNode[T]) len() int {
 	l := 0
+	if n.hasValue() {
+		l++
+	}
 	for _, node := range n.children {
 		l += node.len()
-		if node.hasValue() {
-			l++
-		}
 	}
 	return l
 }

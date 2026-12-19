@@ -131,7 +131,7 @@ func GenEmptyReply(q *dns.Msg, rcode int) *dns.Msg {
 	r.SetRcode(q, rcode)
 
 	var name string
-	if len(q.Question) > 1 {
+	if len(q.Question) > 0 {
 		name = q.Question[0].Name
 	} else {
 		name = "."

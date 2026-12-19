@@ -36,11 +36,12 @@ const (
 
 // ParsePTRQName returns the ip that a PTR query name contains.
 func ParsePTRQName(fqdn string) (netip.Addr, error) {
+	lower := strings.ToLower(fqdn)
 	switch {
-	case strings.HasSuffix(fqdn, IP4arpa):
-		return reverse4(fqdn[:len(fqdn)-len(IP4arpa)])
-	case strings.HasSuffix(fqdn, IP6arpa):
-		return reverse6(fqdn[:len(fqdn)-len(IP6arpa)])
+	case strings.HasSuffix(lower, IP4arpa):
+		return reverse4(lower[:len(lower)-len(IP4arpa)])
+	case strings.HasSuffix(lower, IP6arpa):
+		return reverse6(lower[:len(lower)-len(IP6arpa)])
 	default:
 		return netip.Addr{}, errNotPTRDomain
 	}
@@ -103,7 +104,7 @@ func hex2byte(c byte) (byte, bool) {
 	switch {
 	case '0' <= c && c <= '9':
 		b = c - '0'
-	case 'a' <= lower(c) && lower(c) <= 'z':
+	case 'a' <= lower(c) && lower(c) <= 'f':
 		b = lower(c) - 'a' + 10
 	default:
 		return 0, false

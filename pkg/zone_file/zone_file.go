@@ -66,7 +66,15 @@ func (m *Matcher) Load(r io.Reader) error {
 
 func (m *Matcher) Search(q dns.Question) []dns.RR {
 	q.Name = strings.ToLower(q.Name)
-	return m.m[q]
+	rrs := m.m[q]
+	if len(rrs) == 0 {
+		return nil
+	}
+	out := make([]dns.RR, len(rrs))
+	for i, rr := range rrs {
+		out[i] = dns.Copy(rr)
+	}
+	return out
 }
 
 func (m *Matcher) Reply(q *dns.Msg) *dns.Msg {

@@ -129,8 +129,8 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 			winChan <- nil
 			return
 		}
-		close(primDone)
 		winChan <- qCtxP
+		close(primDone)
 	}()
 
 	// Secondary goroutine.
@@ -164,10 +164,19 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		if f.alwaysStandby {
 			select {
 			case <-ctx.Done():
+				return
 			case <-primDone:
+				return
 			case <-primFailed: // only send secondary result when primary is failed.
 			case <-timer.C: // or timed out.
 			}
+		}
+		// Primary may have completed successfully while secondary was running
+		// (for example after a fast-fallback threshold). Prefer primary.
+		select {
+		case <-primDone:
+			return
+		default:
 		}
 		winChan <- qCtxS
 	}()
@@ -194,5 +203,5 @@ func makeDdlCtx(ctx context.Context, timeout time.Duration) (context.Context, fu
 	if !ok {
 		ddl = time.Now().Add(timeout)
 	}
-	return context.WithDeadline(context.Background(), ddl)
+	return context.WithDeadline(ctx, ddl)
 }

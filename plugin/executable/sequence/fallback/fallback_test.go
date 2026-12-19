@@ -12,6 +12,76 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestFallbackAlwaysStandbyPrefersSuccessfulPrimary(t *testing.T) {
+	primaryStarted := make(chan struct{})
+	releasePrimary := make(chan struct{})
+	secondaryDone := make(chan struct{})
+
+	respond := func(ip string) sequence.Executable {
+		return sequence.ExecutableFunc(func(_ context.Context, qCtx *query_context.Context) error {
+			r := new(dns.Msg)
+			r.SetReply(qCtx.Q())
+			r.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: qCtx.QQuestion().Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.ParseIP(ip).To4(),
+			}}
+			qCtx.SetResponse(r)
+			return nil
+		})
+	}
+
+	primary := sequence.ExecutableFunc(func(ctx context.Context, qCtx *query_context.Context) error {
+		close(primaryStarted)
+		select {
+		case <-releasePrimary:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+		return respond("192.0.2.1").Exec(ctx, qCtx)
+	})
+	secondary := sequence.ExecutableFunc(func(ctx context.Context, qCtx *query_context.Context) error {
+		err := respond("198.51.100.1").Exec(ctx, qCtx)
+		close(secondaryDone)
+		return err
+	})
+
+	f := &fallback{
+		logger:               zap.NewNop(),
+		primary:              primary,
+		secondary:            secondary,
+		fastFallbackDuration: time.Hour,
+		alwaysStandby:        true,
+	}
+	q := new(dns.Msg)
+	q.SetQuestion("example.org.", dns.TypeA)
+	qCtx := query_context.NewContext(q)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- f.Exec(context.Background(), qCtx)
+	}()
+
+	<-primaryStarted
+	<-secondaryDone
+	close(releasePrimary)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fallback did not finish")
+	}
+	r := qCtx.R()
+	if r == nil || len(r.Answer) != 1 {
+		t.Fatalf("response = %v, want one answer", r)
+	}
+	if got := r.Answer[0].(*dns.A).A.String(); got != "192.0.2.1" {
+		t.Fatalf("answer = %s, want primary 192.0.2.1", got)
+	}
+}
+
 func TestFallbackPreservesWinningBranchContext(t *testing.T) {
 	subnet := &dns.EDNS0_SUBNET{
 		Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24,

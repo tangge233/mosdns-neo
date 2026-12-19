@@ -22,6 +22,8 @@ package dual_selector
 import (
 	"context"
 	"io"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -75,7 +77,7 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 		return next.ExecNext(ctx, qCtx)
 	}
 
-	qName := key(q.Question[0].Name)
+	qName := selectorCacheKey(qCtx)
 	if qtype == s.prefer {
 		err := next.ExecNext(ctx, qCtx)
 		if err != nil {
@@ -106,14 +108,16 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 	if !cacheOk {
 		ddl = time.Now().Add(defaultSubRoutineTimeout)
 	}
+	refCtx, cancelRef := context.WithDeadline(ctx, ddl)
+	defer cancelRef()
+	origCtx, cancelOrig := context.WithCancel(ctx)
+	defer cancelOrig()
 
 	shouldBlock := make(chan struct{})
 	shouldPass := make(chan struct{})
 	go func() {
 		qCtx := qCtxPreferred
-		ctx, cancel := context.WithDeadline(context.Background(), ddl)
-		defer cancel()
-		err := next.ExecNext(ctx, qCtx)
+		err := next.ExecNext(refCtx, qCtx)
 		if err != nil {
 			s.L().Warn("reference query routine err", qCtx.InfoField(), zap.Error(err))
 			close(shouldPass)
@@ -133,9 +137,7 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 	qCtxOrg := qCtx.Copy()
 	go func() {
 		qCtx := qCtxOrg
-		ctx, cancel := context.WithDeadline(context.Background(), ddl)
-		defer cancel()
-		doneChan <- next.ExecNext(ctx, qCtx)
+		doneChan <- next.ExecNext(origCtx, qCtx)
 	}()
 
 	select {
@@ -170,6 +172,34 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 func (s *Selector) Close() error {
 	s.preferTypOkCache.Close()
 	return nil
+}
+
+func selectorCacheKey(qCtx *query_context.Context) key {
+	q := qCtx.Q()
+	var b strings.Builder
+	b.WriteString(strings.ToLower(q.Question[0].Name))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(int(q.Question[0].Qclass)))
+	appendECS := func(opt *dns.OPT) {
+		if opt == nil {
+			return
+		}
+		for _, o := range opt.Option {
+			ecs, ok := o.(*dns.EDNS0_SUBNET)
+			if !ok || ecs == nil {
+				continue
+			}
+			b.WriteString("|ecs=")
+			b.WriteString(strconv.Itoa(int(ecs.Family)))
+			b.WriteByte('/')
+			b.WriteString(strconv.Itoa(int(ecs.SourceNetmask)))
+			b.WriteByte('/')
+			b.WriteString(ecs.Address.String())
+		}
+	}
+	appendECS(qCtx.QOpt())
+	appendECS(qCtx.ClientOpt())
+	return key(b.String())
 }
 
 func NewPreferIpv4(bq sequence.BQ) *Selector {

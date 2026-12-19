@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	tableShards = 32
-	gcInterval  = time.Minute
+	tableShards        = 32
+	maxEntriesPerShard = 2048
+	gcInterval         = time.Minute
 )
 
 type Limiter struct {
@@ -63,6 +64,12 @@ func (l *Limiter) Allow(unmappedAddr netip.Addr) bool {
 	shard.m.Lock()
 	e, ok := shard.table[unmappedAddr]
 	if !ok {
+		for len(shard.table) >= maxEntriesPerShard {
+			for oldAddr := range shard.table {
+				delete(shard.table, oldAddr)
+				break
+			}
+		}
 		e = &limiterEntry{
 			l:        rate.NewLimiter(l.Limit, l.Burst),
 			lastSeen: now,

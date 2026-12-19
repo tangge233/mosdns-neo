@@ -72,8 +72,12 @@ func NewContext(q *dns.Msg) *Context {
 		ctx.respOpt = newOpt()
 
 		// RFC 3225 3
-		// The DO bit of the query MUST be copied in the response.
+		// The DO bit of the query MUST be copied in the response, and a
+		// forwarding resolver must preserve it in the query sent upstream.
 		if ctx.clientOpt.Do() {
+			if qOpt := findOpt(ctx.query); qOpt != nil {
+				setDo(qOpt, true)
+			}
 			setDo(ctx.respOpt, true)
 		}
 	}
