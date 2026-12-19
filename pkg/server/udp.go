@@ -29,8 +29,11 @@ import (
 	"go.uber.org/zap"
 )
 
+const defaultMaxConcurrentUDPQueries = 4096
+
 type UDPServerOpts struct {
-	Logger *zap.Logger
+	Logger        *zap.Logger
+	MaxConcurrent int
 }
 
 // ServeUDP starts a server at c. It returns if c had a read error.
@@ -41,6 +44,12 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 	if logger == nil {
 		logger = nopLogger
 	}
+
+	maxConcurrent := opts.MaxConcurrent
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultMaxConcurrentUDPQueries
+	}
+	querySem := make(chan struct{}, maxConcurrent)
 
 	listenerCtx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(errListenerCtxCanceled)
@@ -73,7 +82,7 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 
 		q := new(dns.Msg)
 		if err := q.Unpack((*rb)[:n]); err != nil {
-			logger.Warn("invalid msg", zap.Error(err), zap.Binary("msg", (*rb)[:n]), zap.Stringer("from", remoteAddr))
+			logger.Warn("invalid msg", zap.Error(err), zap.Int("size", n), zap.Stringer("from", remoteAddr))
 			continue
 		}
 
@@ -87,7 +96,15 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 		}
 
 		// handle query
+		select {
+		case querySem <- struct{}{}:
+		default:
+			// Server is saturated; drop the packet rather than growing
+			// an unbounded number of query goroutines.
+			continue
+		}
 		go func() {
+			defer func() { <-querySem }()
 			payload := h.Handle(listenerCtx, q, QueryMeta{ClientAddr: remoteAddr.Addr(), FromUDP: true}, pool.PackBuffer)
 			if payload == nil {
 				return

@@ -37,12 +37,21 @@ const (
 	tcpFirstReadTimeout   = time.Second * 2
 )
 
+const (
+	defaultMaxConcurrentTCPQueries = 4096
+	tcpWriteTimeout                = time.Second * 10
+)
+
 type TCPServerOpts struct {
 	// Nil logger == nop
 	Logger *zap.Logger
 
 	// Default is defaultTCPIdleTimeout.
 	IdleTimeout time.Duration
+
+	// MaxConcurrentQueries limits total in-flight queries across all
+	// connections. Zero means defaultMaxConcurrentTCPQueries.
+	MaxConcurrentQueries int
 }
 
 // ServeTCP starts a server at l. It returns if l had an Accept() error.
@@ -60,6 +69,12 @@ func ServeTCP(l net.Listener, h Handler, opts TCPServerOpts) error {
 	if idleTimeout < firstReadTimeout {
 		firstReadTimeout = idleTimeout
 	}
+
+	maxConcurrent := opts.MaxConcurrentQueries
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultMaxConcurrentTCPQueries
+	}
+	querySem := make(chan struct{}, maxConcurrent)
 
 	listenerCtx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(errListenerCtxCanceled)
@@ -95,7 +110,13 @@ func ServeTCP(l net.Listener, h Handler, opts TCPServerOpts) error {
 				}
 
 				// handle query
+				select {
+				case querySem <- struct{}{}:
+				case <-tcpConnCtx.Done():
+					return
+				}
 				go func() {
+					defer func() { <-querySem }()
 					var clientAddr netip.Addr
 					ta, ok := c.RemoteAddr().(*net.TCPAddr)
 					if ok {
@@ -108,6 +129,7 @@ func ServeTCP(l net.Listener, h Handler, opts TCPServerOpts) error {
 					}
 					defer pool.ReleaseBuf(r)
 
+					_ = c.SetWriteDeadline(time.Now().Add(tcpWriteTimeout))
 					if _, err := c.Write(*r); err != nil {
 						logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
 						return

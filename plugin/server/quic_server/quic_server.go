@@ -55,11 +55,29 @@ func (a *Args) init() {
 type QuicServer struct {
 	args *Args
 
-	l *quic.Listener
+	l  *quic.Listener
+	qt *quic.Transport
+	uc net.PacketConn
 }
 
 func (s *QuicServer) Close() error {
-	return s.l.Close()
+	var firstErr error
+	if s.l != nil {
+		if err := s.l.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.qt != nil {
+		if err := s.qt.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.uc != nil {
+		if err := s.uc.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
@@ -67,6 +85,10 @@ func Init(bp *coremain.BP, args any) (any, error) {
 }
 
 func StartServer(bp *coremain.BP, args *Args) (*QuicServer, error) {
+	args.init()
+	if len(args.Listen) == 0 {
+		return nil, errors.New("quic_server listen address is required")
+	}
 	logger := bp.L()
 
 	dh, err := server_utils.NewHandler(bp, args.Entry)
@@ -88,6 +110,12 @@ func StartServer(bp *coremain.BP, args *Args) (*QuicServer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen socket, %w", err)
 	}
+	cleanupUC := true
+	defer func() {
+		if cleanupUC {
+			_ = uc.Close()
+		}
+	}()
 
 	idleTimeout := time.Duration(args.IdleTimeout) * time.Second
 
@@ -103,13 +131,17 @@ func StartServer(bp *coremain.BP, args *Args) (*QuicServer, error) {
 		MaxIncomingUniStreams: -1,
 	}
 
-	srk, _, err := utils.InitQUICSrkFromIfaceMac()
+	srk, err := utils.InitQUICStatelessResetKey()
 	if err != nil {
 		logger.Warn("failed to init quic stateless reset key, it will be disabled", zap.Error(err))
 	}
+	var statelessResetKey *quic.StatelessResetKey
+	if srk != nil {
+		statelessResetKey = (*quic.StatelessResetKey)(srk)
+	}
 	qt := &quic.Transport{
 		Conn:              uc,
-		StatelessResetKey: (*quic.StatelessResetKey)(srk),
+		StatelessResetKey: statelessResetKey,
 	}
 
 	quicListener, err := qt.Listen(tlsConfig, quicConfig)
@@ -117,6 +149,7 @@ func StartServer(bp *coremain.BP, args *Args) (*QuicServer, error) {
 		qt.Close()
 		return nil, fmt.Errorf("failed to listen quic, %w", err)
 	}
+	cleanupUC = false
 	bp.L().Info("quic server started", zap.Stringer("addr", quicListener.Addr()))
 
 	go func() {
@@ -128,5 +161,7 @@ func StartServer(bp *coremain.BP, args *Args) (*QuicServer, error) {
 	return &QuicServer{
 		args: args,
 		l:    quicListener,
+		qt:   qt,
+		uc:   uc,
 	}, nil
 }

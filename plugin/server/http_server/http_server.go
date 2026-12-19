@@ -17,7 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-package tcp_server
+package http_server
 
 import (
 	"context"
@@ -70,9 +70,23 @@ func Init(bp *coremain.BP, args any) (any, error) {
 	return StartServer(bp, args.(*Args))
 }
 
+const maxConcurrentHTTPQueries = 4096
+
 func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
+	args.init()
+	if len(args.Listen) == 0 {
+		return nil, fmt.Errorf("http_server listen address is required")
+	}
 	mux := http.NewServeMux()
-	for _, entry := range args.Entries {
+	seenPaths := make(map[string]struct{}, len(args.Entries))
+	for i, entry := range args.Entries {
+		if len(entry.Path) == 0 || entry.Path[0] != '/' {
+			return nil, fmt.Errorf("entries[%d].path must start with '/'", i)
+		}
+		if _, dup := seenPaths[entry.Path]; dup {
+			return nil, fmt.Errorf("duplicated http entries path %s", entry.Path)
+		}
+		seenPaths[entry.Path] = struct{}{}
 		dh, err := server_utils.NewHandler(bp, entry.Exec)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init dns handler, %w", err)
@@ -104,12 +118,24 @@ func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(true)
+	querySem := make(chan struct{}, maxConcurrentHTTPQueries)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case querySem <- struct{}{}:
+			defer func() { <-querySem }()
+			mux.ServeHTTP(w, r)
+		default:
+			http.Error(w, "server busy", http.StatusServiceUnavailable)
+		}
+	})
 	hs := &http.Server{
-		Handler:        mux,
-		ReadTimeout:    time.Second,
-		IdleTimeout:    time.Duration(args.IdleTimeout) * time.Second,
-		MaxHeaderBytes: 512,
-		Protocols:      protocols,
+		Handler:           handler,
+		ReadHeaderTimeout: time.Second * 5,
+		ReadTimeout:       time.Second * 10,
+		WriteTimeout:      time.Second * 15,
+		IdleTimeout:       time.Duration(args.IdleTimeout) * time.Second,
+		MaxHeaderBytes:    16 * 1024,
+		Protocols:         protocols,
 		HTTP2: &http.HTTP2Config{
 			MaxReadFrameSize:              16 * 1024,
 			MaxReceiveBufferPerConnection: 64 * 1024,

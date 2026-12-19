@@ -125,6 +125,8 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 }
 
 // opt can be nil.
+const maxEDNSUDPSize = 4096
+
 func getValidUDPSize(opt *dns.OPT) int {
 	var s uint16
 	if opt != nil {
@@ -132,6 +134,9 @@ func getValidUDPSize(opt *dns.OPT) int {
 	}
 	if s < dns.MinMsgSize {
 		s = dns.MinMsgSize
+	}
+	if s > maxEDNSUDPSize {
+		s = maxEDNSUDPSize
 	}
 	return int(s)
 }

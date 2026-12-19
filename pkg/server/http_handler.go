@@ -24,12 +24,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/netip"
 	"strings"
 
 	"github.com/miekg/dns"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
+	"github.com/tangge233/mosdns-neo/pkg/utils"
 	"go.uber.org/zap"
 )
 
@@ -63,22 +65,33 @@ func NewHttpHandler(h Handler, opts HttpHandlerOpts) *HttpHandler {
 }
 
 func (h *HttpHandler) warnErr(req *http.Request, msg string, err error) {
-	h.logger.Warn(msg, zap.String("from", req.RemoteAddr), zap.String("method", req.Method), zap.String("url", req.RequestURI), zap.Error(err))
+	path := ""
+	if req.URL != nil {
+		path = req.URL.Path
+	}
+	h.logger.Warn(msg, zap.String("from", req.RemoteAddr), zap.String("method", req.Method), zap.String("path", path), zap.Error(err))
 }
 
 func (h *HttpHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// If server is on unix domain socket, RemoteAddr is not ip:port.
 	// Just ignore it.
 	// https://github.com/IrineSistiana/mosdns/issues/830
-	addrPort, _ := netip.ParseAddrPort(req.RemoteAddr)
+	addrPort, parseErr := netip.ParseAddrPort(req.RemoteAddr)
 	clientAddr := addrPort.Addr()
+	trustHeader := parseErr == nil && utils.IsPrivateAddr(clientAddr)
+	if parseErr != nil {
+		// Unix domain socket peers are local and trusted.
+		trustHeader = true
+	}
 
 	// read remote addr from header
-	if header := h.srcIPHeader; len(header) != 0 {
+	// Only trust forwarding headers from private/loopback peers. A peer on a
+	// public address could otherwise spoof client_ip/rate_limiter/ECS.
+	if header := h.srcIPHeader; len(header) != 0 && trustHeader {
 		if xff := req.Header.Get(header); len(xff) != 0 {
 			addr, err := readClientAddrFromXFF(xff)
 			if err != nil {
-				h.warnErr(req, "failed to get client ip from header", fmt.Errorf("failed to prase header %s: %s, %s", header, xff, err))
+				h.warnErr(req, "failed to get client ip from header", fmt.Errorf("failed to parse header %s: %w", header, err))
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -127,13 +140,23 @@ var errInvalidMediaType = errors.New("missing or invalid media type header")
 
 var bufPool = pool.NewBytesBufPool(512)
 
+func hasMediaType(headerValue, want string) bool {
+	for _, part := range strings.Split(headerValue, ",") {
+		mt, _, err := mime.ParseMediaType(strings.TrimSpace(part))
+		if err == nil && mt == want {
+			return true
+		}
+	}
+	return false
+}
+
 func ReadMsgFromReq(req *http.Request) (*dns.Msg, error) {
 	var b []byte
 
 	switch req.Method {
 	case http.MethodGet:
 		// Check accept header
-		if req.Header.Get("Accept") != "application/dns-message" {
+		if !hasMediaType(req.Header.Get("Accept"), "application/dns-message") {
 			return nil, errInvalidMediaType
 		}
 
@@ -154,7 +177,7 @@ func ReadMsgFromReq(req *http.Request) (*dns.Msg, error) {
 
 	case http.MethodPost:
 		// Check Content-Type header
-		if req.Header.Get("Content-Type") != "application/dns-message" {
+		if !hasMediaType(req.Header.Get("Content-Type"), "application/dns-message") {
 			return nil, errInvalidMediaType
 		}
 
@@ -171,7 +194,7 @@ func ReadMsgFromReq(req *http.Request) (*dns.Msg, error) {
 
 	m := new(dns.Msg)
 	if err := m.Unpack(b); err != nil {
-		return nil, fmt.Errorf("failed to unpack msg [%x], %w", b, err)
+		return nil, fmt.Errorf("failed to unpack msg: %w", err)
 	}
 	return m, nil
 }

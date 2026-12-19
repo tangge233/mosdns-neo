@@ -38,6 +38,8 @@ const (
 	quicFirstReadTimeout        = time.Second * 2
 	defaultMaxDoQStreams        = 512
 	defaultMaxDoQStreamsPerConn = 64
+	defaultMaxDoQConnections    = 1024
+	streamWriteTimeout          = time.Second * 5
 	doqExcessiveLoadErrorCode   = quic.StreamErrorCode(0x4)
 )
 
@@ -46,6 +48,7 @@ type DoQServerOpts struct {
 	IdleTimeout                 time.Duration
 	MaxConcurrentStreams        int
 	MaxConcurrentStreamsPerConn int
+	MaxConcurrentConnections    int
 }
 
 // ServeDoQ starts a server at l. It returns if l had an Accept() error.
@@ -80,6 +83,11 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 	// Bound the number of in-flight stream handlers. Each stalled stream can
 	// otherwise hold a goroutine and read buffer until its deadline expires.
 	streamSem := make(chan struct{}, maxStreams)
+	maxConns := opts.MaxConcurrentConnections
+	if maxConns <= 0 {
+		maxConns = defaultMaxDoQConnections
+	}
+	connSem := make(chan struct{}, maxConns)
 
 	listenerCtx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(errListenerCtxCanceled)
@@ -90,8 +98,15 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 		}
 
 		// handle connection
+		select {
+		case connSem <- struct{}{}:
+		default:
+			_ = c.CloseWithError(0, "excessive load")
+			continue
+		}
 		connCtx, cancelConn := context.WithCancelCause(listenerCtx)
 		go func() {
+			defer func() { <-connSem }()
 			defer c.CloseWithError(0, "")
 			defer cancelConn(errConnectionCtxCanceled)
 
@@ -165,9 +180,11 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 					if resp == nil {
 						return
 					}
+					defer pool.ReleaseBuf(resp)
 					// Enforce RFC 9250's zero message ID defensively even if a
 					// downstream plugin copied a response with a non-zero ID.
 					setDoQResponseIDZero(resp)
+					_ = stream.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
 					if _, err := stream.Write(*resp); err != nil {
 						logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
 					}
