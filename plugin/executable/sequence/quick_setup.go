@@ -1,14 +1,14 @@
 /*
  * Copyright (C) 2020-2022, IrineSistiana
  *
- * This file is part of mosdns.
+ * This file is part of mosdns-neo.
  *
- * mosdns is free software: you can redistribute it and/or modify
+ * mosdns-neo is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * mosdns is distributed in the hope that it will be useful,
+ * mosdns-neo is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
@@ -21,24 +21,24 @@ package sequence
 
 import (
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/tangge233/mosdns-neo/coremain"
 	"go.uber.org/zap"
 	"sync"
 )
 
 type BQ interface {
-	// M returns a non-nil *coremain.Mosdns.
-	M() *coremain.Mosdns
+	// M returns a non-nil *coremain.MosdnsNeo.
+	M() *coremain.MosdnsNeo
 	// L returns a non-nil *zap.Logger.
 	L() *zap.Logger
 }
 
 type bq struct {
-	m *coremain.Mosdns
+	m *coremain.MosdnsNeo
 	l *zap.Logger
 }
 
-func (bq *bq) M() *coremain.Mosdns {
+func (bq *bq) M() *coremain.MosdnsNeo {
 	return bq.m
 }
 
@@ -46,7 +46,7 @@ func (bq *bq) L() *zap.Logger {
 	return bq.l
 }
 
-func NewBQ(m *coremain.Mosdns, l *zap.Logger) BQ {
+func NewBQ(m *coremain.MosdnsNeo, l *zap.Logger) BQ {
 	return &bq{m: m, l: l}
 }
 

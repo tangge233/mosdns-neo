@@ -4,17 +4,17 @@ import (
 	"context"
 	"testing"
 
-	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/miekg/dns"
+	"github.com/tangge233/mosdns-neo/pkg/query_context"
 )
 
 func TestQuickSetupEnvKeyValue(t *testing.T) {
-	t.Setenv("MOSDNS_ENV_TEST_KEY", "expected")
+	t.Setenv("MOSDNS_NEO_ENV_TEST_KEY", "expected")
 	ctx := query_context.NewContext(new(dns.Msg))
 	for expr, want := range map[string]bool{
-		"MOSDNS_ENV_TEST_KEY":          true,
-		"MOSDNS_ENV_TEST_KEY expected": true,
-		"MOSDNS_ENV_TEST_KEY wrong":    false,
+		"MOSDNS_NEO_ENV_TEST_KEY":          true,
+		"MOSDNS_NEO_ENV_TEST_KEY expected": true,
+		"MOSDNS_NEO_ENV_TEST_KEY wrong":    false,
 	} {
 		m, err := QuickSetup(nil, expr)
 		if err != nil {
@@ -28,7 +28,7 @@ func TestQuickSetupEnvKeyValue(t *testing.T) {
 			t.Fatalf("Match(%q) = %v, want %v", expr, got, want)
 		}
 	}
-	if _, err := QuickSetup(nil, "MOSDNS_ENV_TEST_KEY expected extra"); err == nil {
+	if _, err := QuickSetup(nil, "MOSDNS_NEO_ENV_TEST_KEY expected extra"); err == nil {
 		t.Fatal("expected error for too many args")
 	}
 }

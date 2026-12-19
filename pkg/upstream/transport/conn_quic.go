@@ -5,9 +5,9 @@ import (
 	"encoding/binary"
 	"time"
 
-	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
-	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/quic-go/quic-go"
+	"github.com/tangge233/mosdns-neo/pkg/dnsutils"
+	"github.com/tangge233/mosdns-neo/pkg/pool"
 )
 
 const (

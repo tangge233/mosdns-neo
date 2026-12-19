@@ -1,14 +1,14 @@
 /*
  * Copyright (C) 2020-2022, IrineSistiana
  *
- * This file is part of mosdns.
+ * This file is part of mosdns-neo.
  *
- * mosdns is free software: you can redistribute it and/or modify
+ * mosdns-neo is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * mosdns is distributed in the hope that it will be useful,
+ * mosdns-neo is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
@@ -21,8 +21,8 @@ package coremain
 
 import (
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/go-chi/chi/v5"
+	"github.com/tangge233/mosdns-neo/pkg/utils"
 	"go.uber.org/zap"
 	"reflect"
 	"sync"
@@ -86,8 +86,8 @@ func GetPluginType(typ string) (PluginTypeInfo, bool) {
 	return info, ok
 }
 
-// newPlugin initializes a Plugin from c and adds it to mosdns.
-func (m *Mosdns) newPlugin(c PluginConfig) error {
+// newPlugin initializes a Plugin from c and adds it to mosdns-neo.
+func (m *MosdnsNeo) newPlugin(c PluginConfig) error {
 	if len(c.Tag) == 0 {
 		c.Tag = fmt.Sprintf("anonymouse_%s_%d", c.Type, len(m.plugins))
 	}
@@ -164,12 +164,12 @@ func LoadNewPersetPluginFuncs() map[string]NewPersetPluginFunc {
 
 type BP struct {
 	tag string
-	m   *Mosdns
+	m   *MosdnsNeo
 	l   *zap.Logger
 }
 
 // NewBP creates a new BP. m MUST NOT nil.
-func NewBP(tag string, m *Mosdns) *BP {
+func NewBP(tag string, m *MosdnsNeo) *BP {
 	return &BP{
 		tag: tag,
 		l:   m.Logger().Named(tag),
@@ -182,8 +182,8 @@ func (p *BP) L() *zap.Logger {
 	return p.l
 }
 
-// M returns a non-nil Mosdns.
-func (p *BP) M() *Mosdns {
+// M returns a non-nil MosdnsNeo.
+func (p *BP) M() *MosdnsNeo {
 	return p.m
 }
 
@@ -194,7 +194,7 @@ func (p *BP) Tag() string {
 	return p.tag
 }
 
-// RegAPI mounts mux to mosdns api. Note: Plugins MUST NOT call RegAPI twice.
+// RegAPI mounts mux to mosdns-neo api. Note: Plugins MUST NOT call RegAPI twice.
 // Since mounting same path to root chi.Mux causes runtime panic.
 func (p *BP) RegAPI(mux *chi.Mux) {
 	p.m.RegPluginAPI(p.tag, mux)

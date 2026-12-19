@@ -1,14 +1,14 @@
 /*
  * Copyright (C) 2020-2022, IrineSistiana
  *
- * This file is part of mosdns.
+ * This file is part of mosdns-neo.
  *
- * mosdns is free software: you can redistribute it and/or modify
+ * mosdns-neo is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * mosdns is distributed in the hope that it will be useful,
+ * mosdns-neo is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
@@ -23,19 +23,19 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/mlog"
-	"github.com/IrineSistiana/mosdns/v5/pkg/safe_close"
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/tangge233/mosdns-neo/mlog"
+	"github.com/tangge233/mosdns-neo/pkg/safe_close"
 	"go.uber.org/zap"
 	"io"
 	"net/http"
 	"net/http/pprof"
 )
 
-type Mosdns struct {
+type MosdnsNeo struct {
 	logger *zap.Logger // non-nil logger.
 
 	// Plugins
@@ -46,15 +46,15 @@ type Mosdns struct {
 	sc         *safe_close.SafeClose
 }
 
-// NewMosdns initializes a mosdns instance and its plugins.
-func NewMosdns(cfg *Config) (*Mosdns, error) {
+// NewMosdnsNeo initializes a mosdns-neo instance and its plugins.
+func NewMosdnsNeo(cfg *Config) (*MosdnsNeo, error) {
 	// Init logger.
 	lg, err := mlog.NewLogger(cfg.Log)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init logger: %w", err)
 	}
 
-	m := &Mosdns{
+	m := &MosdnsNeo{
 		logger:     lg,
 		plugins:    make(map[string]any),
 		httpMux:    chi.NewRouter(),
@@ -122,9 +122,9 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 	return m, nil
 }
 
-// NewTestMosdnsWithPlugins returns a mosdns instance for testing.
-func NewTestMosdnsWithPlugins(p map[string]any) *Mosdns {
-	return &Mosdns{
+// NewTestMosdnsNeoWithPlugins returns a mosdns-neo instance for testing.
+func NewTestMosdnsNeoWithPlugins(p map[string]any) *MosdnsNeo {
+	return &MosdnsNeo{
 		logger:     mlog.Nop(),
 		httpMux:    chi.NewRouter(),
 		plugins:    p,
@@ -133,35 +133,35 @@ func NewTestMosdnsWithPlugins(p map[string]any) *Mosdns {
 	}
 }
 
-func (m *Mosdns) GetSafeClose() *safe_close.SafeClose {
+func (m *MosdnsNeo) GetSafeClose() *safe_close.SafeClose {
 	return m.sc
 }
 
 // CloseWithErr is a shortcut for m.sc.SendCloseSignal
-func (m *Mosdns) CloseWithErr(err error) {
+func (m *MosdnsNeo) CloseWithErr(err error) {
 	m.sc.SendCloseSignal(err)
 }
 
 // Logger returns a non-nil logger.
-func (m *Mosdns) Logger() *zap.Logger {
+func (m *MosdnsNeo) Logger() *zap.Logger {
 	return m.logger
 }
 
 // GetPlugin returns a plugin.
-func (m *Mosdns) GetPlugin(tag string) any {
+func (m *MosdnsNeo) GetPlugin(tag string) any {
 	return m.plugins[tag]
 }
 
-// GetMetricsReg returns a prometheus.Registerer with a prefix of "mosdns_"
-func (m *Mosdns) GetMetricsReg() prometheus.Registerer {
-	return prometheus.WrapRegistererWithPrefix("mosdns_", m.metricsReg)
+// GetMetricsReg returns a prometheus.Registerer with a prefix of "mosdns_neo_"
+func (m *MosdnsNeo) GetMetricsReg() prometheus.Registerer {
+	return prometheus.WrapRegistererWithPrefix("mosdns_neo_", m.metricsReg)
 }
 
-func (m *Mosdns) GetAPIRouter() *chi.Mux {
+func (m *MosdnsNeo) GetAPIRouter() *chi.Mux {
 	return m.httpMux
 }
 
-func (m *Mosdns) RegPluginAPI(tag string, mux *chi.Mux) {
+func (m *MosdnsNeo) RegPluginAPI(tag string, mux *chi.Mux) {
 	m.httpMux.Mount("/plugins/"+tag, mux)
 }
 
@@ -173,7 +173,7 @@ func newMetricsReg() *prometheus.Registry {
 }
 
 // initHttpMux initializes api entries. It MUST be called after m.metricsReg being initialized.
-func (m *Mosdns) initHttpMux() {
+func (m *MosdnsNeo) initHttpMux() {
 	// Register metrics.
 	m.httpMux.Method(http.MethodGet, "/metrics", promhttp.HandlerFor(m.metricsReg, promhttp.HandlerOpts{}))
 
@@ -204,7 +204,7 @@ func (m *Mosdns) initHttpMux() {
 	m.httpMux.MethodNotAllowed(invalidApiReqHelper)
 }
 
-func (m *Mosdns) loadPresetPlugins() error {
+func (m *MosdnsNeo) loadPresetPlugins() error {
 	for tag, f := range LoadNewPersetPluginFuncs() {
 		p, err := f(NewBP(tag, m))
 		if err != nil {
@@ -216,7 +216,7 @@ func (m *Mosdns) loadPresetPlugins() error {
 }
 
 // loadPluginsFromCfg loads plugins from this config. It follows include first.
-func (m *Mosdns) loadPluginsFromCfg(cfg *Config, includeDepth int) error {
+func (m *MosdnsNeo) loadPluginsFromCfg(cfg *Config, includeDepth int) error {
 	const maxIncludeDepth = 8
 	if includeDepth > maxIncludeDepth {
 		return errors.New("maximum include depth reached")

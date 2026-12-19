@@ -1,4 +1,4 @@
-name: Test mosdns
+name: Test mosdns-neo
 
 on:
   push:

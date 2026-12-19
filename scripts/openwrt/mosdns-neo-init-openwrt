@@ -2,14 +2,14 @@
 #
 # Copyright (C) 2020-2022, IrineSistiana
 #
-# This file is part of mosdns.
+# This file is part of mosdns-neo.
 #
-# mosdns is free software: you can redistribute it and/or modify
+# mosdns-neo is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
-# mosdns is distributed in the hope that it will be useful,
+# mosdns-neo is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # GNU General Public License for more details.
@@ -22,8 +22,8 @@ START=99
 USE_PROCD=1
 
 #####  ONLY CHANGE THIS BLOCK  ######
-PROG=/usr/bin/mosdns # where is mosdns
-RES_DIR=/etc/mosdns/ # resource dir / working dir / the dir where you store ip/domain lists
+PROG=/usr/bin/mosdns-neo # where is mosdns-neo
+RES_DIR=/etc/mosdns-neo/ # resource dir / working dir / the dir where you store ip/domain lists
 CONF=./config.yaml   # where is the config file, it can be a relative path to $RES_DIR
 #####  ONLY CHANGE THIS BLOCK  ######
 
@@ -36,12 +36,12 @@ start_service() {
   procd_set_param stderr 1
   procd_set_param respawn "${respawn_threshold:-3600}" "${respawn_timeout:-5}" "${respawn_retry:-5}"
   procd_close_instance
-  echo "mosdns is started!"
+  echo "mosdns-neo is started!"
 }
 
 reload_service() {
   stop
   sleep 2s
-  echo "mosdns is restarted!"
+  echo "mosdns-neo is restarted!"
   start
 }

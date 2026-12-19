@@ -1,14 +1,14 @@
 /*
  * Copyright (C) 2020-2022, IrineSistiana
  *
- * This file is part of mosdns.
+ * This file is part of mosdns-neo.
  *
- * mosdns is free software: you can redistribute it and/or modify
+ * mosdns-neo is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * mosdns is distributed in the hope that it will be useful,
+ * mosdns-neo is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
@@ -21,9 +21,9 @@ package coremain
 
 import (
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/kardianos/service"
 	"github.com/spf13/cobra"
+	"github.com/tangge233/mosdns-neo/mlog"
 	"go.uber.org/zap"
 	"os"
 	"path/filepath"
@@ -34,15 +34,15 @@ var (
 	// initialized by "service" sub command
 	svc    service.Service
 	svcCfg = &service.Config{
-		Name:        "mosdns",
-		DisplayName: "mosdns",
+		Name:        "mosdns-neo",
+		DisplayName: "mosdns-neo",
 		Description: "A DNS forwarder",
 	}
 )
 
 type serverService struct {
 	f *serverFlags
-	m *Mosdns
+	m *MosdnsNeo
 }
 
 func (ss *serverService) Start(s service.Service) error {
@@ -83,7 +83,7 @@ func newSvcInstallCmd() *cobra.Command {
 	sf := new(serverFlags)
 	c := &cobra.Command{
 		Use:   "install [-d working_dir] [-c config_file]",
-		Short: "Install mosdns as a system service.",
+		Short: "Install mosdns-neo as a system service.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(sf.dir) > 0 {
@@ -118,7 +118,7 @@ func newSvcInstallCmd() *cobra.Command {
 func newSvcUninstallCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "uninstall",
-		Short: "Uninstall mosdns from system service.",
+		Short: "Uninstall mosdns-neo from system service.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return svc.Uninstall()
@@ -132,7 +132,7 @@ func newSvcUninstallCmd() *cobra.Command {
 func newSvcStartCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "start",
-		Short: "Start mosdns system service.",
+		Short: "Start mosdns-neo system service.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := svc.Start(); err != nil {
@@ -149,7 +149,7 @@ func newSvcStartCmd() *cobra.Command {
 				case service.StatusRunning:
 					mlog.S().Info("service is running")
 				case service.StatusStopped:
-					mlog.S().Error("service is stopped, check mosdns and system service log for more info")
+					mlog.S().Error("service is stopped, check mosdns-neo and system service log for more info")
 				default:
 					mlog.S().Warn("cannot get service status, system may not support this operation")
 				}
@@ -166,7 +166,7 @@ func newSvcStartCmd() *cobra.Command {
 func newSvcStopCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "stop",
-		Short: "Stop mosdns system service.",
+		Short: "Stop mosdns-neo system service.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return svc.Stop()
@@ -180,7 +180,7 @@ func newSvcStopCmd() *cobra.Command {
 func newSvcRestartCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "restart",
-		Short: "Restart mosdns system service.",
+		Short: "Restart mosdns-neo system service.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return svc.Restart()
@@ -194,7 +194,7 @@ func newSvcRestartCmd() *cobra.Command {
 func newSvcStatusCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "status",
-		Short: "Status of mosdns system service.",
+		Short: "Status of mosdns-neo system service.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := svc.Status()

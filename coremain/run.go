@@ -1,14 +1,14 @@
 /*
  * Copyright (C) 2020-2022, IrineSistiana
  *
- * This file is part of mosdns.
+ * This file is part of mosdns-neo.
  *
- * mosdns is free software: you can redistribute it and/or modify
+ * mosdns-neo is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * mosdns is distributed in the hope that it will be useful,
+ * mosdns-neo is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
@@ -21,11 +21,11 @@ package coremain
 
 import (
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/mlog"
-	"github.com/kardianos/service"
 	"github.com/go-viper/mapstructure/v2"
+	"github.com/kardianos/service"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"github.com/tangge233/mosdns-neo/mlog"
 	"go.uber.org/zap"
 	"os"
 	"os/signal"
@@ -41,14 +41,14 @@ type serverFlags struct {
 }
 
 var rootCmd = &cobra.Command{
-	Use: "mosdns",
+	Use: "mosdns-neo",
 }
 
 func init() {
 	sf := new(serverFlags)
 	startCmd := &cobra.Command{
 		Use:   "start [-c config_file] [-d working_dir]",
-		Short: "Start mosdns main program.",
+		Short: "Start mosdns-neo main program.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if sf.asService {
 				svc, err := service.New(&serverService{f: sf}, svcCfg)
@@ -85,7 +85,7 @@ func init() {
 
 	serviceCmd := &cobra.Command{
 		Use:   "service",
-		Short: "Manage mosdns as a system service.",
+		Short: "Manage mosdns-neo as a system service.",
 	}
 	serviceCmd.PersistentPreRunE = initService
 	serviceCmd.AddCommand(
@@ -107,7 +107,7 @@ func Run() error {
 	return rootCmd.Execute()
 }
 
-func NewServer(sf *serverFlags) (*Mosdns, error) {
+func NewServer(sf *serverFlags) (*MosdnsNeo, error) {
 	if sf.cpu > 0 {
 		runtime.GOMAXPROCS(sf.cpu)
 	}
@@ -126,7 +126,7 @@ func NewServer(sf *serverFlags) (*Mosdns, error) {
 	}
 	mlog.L().Info("main config loaded", zap.String("file", fileUsed))
 
-	return NewMosdns(cfg)
+	return NewMosdnsNeo(cfg)
 }
 
 // loadConfig load a config from a file. If filePath is empty, it will

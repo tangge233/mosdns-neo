@@ -1,14 +1,14 @@
 /*
  * Copyright (C) 2020-2022, IrineSistiana
  *
- * This file is part of mosdns.
+ * This file is part of mosdns-neo.
  *
- * mosdns is free software: you can redistribute it and/or modify
+ * mosdns-neo is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * mosdns is distributed in the hope that it will be useful,
+ * mosdns-neo is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
@@ -27,10 +27,10 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/IrineSistiana/mosdns/v5/coremain"
-	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
-	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
+	"github.com/tangge233/mosdns-neo/coremain"
+	"github.com/tangge233/mosdns-neo/pkg/query_context"
+	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
 )
 
 const PluginType = "ecs_handler"
@@ -39,7 +39,7 @@ func init() {
 	coremain.RegNewPluginFunc(PluginType, Init, func() any { return new(Args) })
 
 	// Compatible for old ecs plugin
-	// TODO: Remove this in mosdns v6, probably.
+	// TODO: Remove this in mosdns-neo v6, probably.
 	sequence.MustRegExecQuickSetup("ecs", QuickSetupOldECS)
 }
 

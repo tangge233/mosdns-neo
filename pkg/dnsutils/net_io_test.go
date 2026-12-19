@@ -7,7 +7,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/tangge233/mosdns-neo/pkg/pool"
 )
 
 func TestReadRawMsgFromTCP(t *testing.T) {

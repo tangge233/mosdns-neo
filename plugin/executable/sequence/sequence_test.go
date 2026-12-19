@@ -1,14 +1,14 @@
 /*
  * Copyright (C) 2020-2022, IrineSistiana
  *
- * This file is part of mosdns.
+ * This file is part of mosdns-neo.
  *
- * mosdns is free software: you can redistribute it and/or modify
+ * mosdns-neo is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * mosdns is distributed in the hope that it will be useful,
+ * mosdns-neo is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
@@ -24,9 +24,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/IrineSistiana/mosdns/v5/coremain"
-	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/miekg/dns"
+	"github.com/tangge233/mosdns-neo/coremain"
+	"github.com/tangge233/mosdns-neo/pkg/query_context"
 )
 
 type dummy struct {
@@ -174,7 +174,7 @@ func Test_sequence_Exec(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ps := make(map[string]any)
-			m := coremain.NewTestMosdnsWithPlugins(ps)
+			m := coremain.NewTestMosdnsNeoWithPlugins(ps)
 			preparePlugins(ps)
 			if len(tt.ra2) > 0 {
 				s, err := NewSequence(coremain.NewBP("test", m), tt.ra2)

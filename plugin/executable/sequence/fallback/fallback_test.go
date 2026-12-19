@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
-	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
+	"github.com/tangge233/mosdns-neo/pkg/query_context"
+	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
 	"go.uber.org/zap"
 )
 

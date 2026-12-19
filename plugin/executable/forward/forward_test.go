@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
-	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
-	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
 	"github.com/miekg/dns"
+	"github.com/tangge233/mosdns-neo/pkg/pool"
+	"github.com/tangge233/mosdns-neo/pkg/query_context"
+	"github.com/tangge233/mosdns-neo/pkg/upstream"
 	"go.uber.org/zap"
 )
 

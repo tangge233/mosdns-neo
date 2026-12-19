@@ -1,4 +1,4 @@
-module github.com/IrineSistiana/mosdns/v5
+module github.com/tangge233/mosdns-neo
 
 go 1.26.0
 
