@@ -21,10 +21,13 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,10 +41,16 @@ const (
 	minimumUpdateInterval = time.Minute * 5
 	retryInterval         = time.Second * 2
 	queryTimeout          = time.Second * 5
+	bootstrapUDPBufSize   = 1200
+
+	// Cap bootstrap TTLs so a single response cannot pin a bootstrap address
+	// for years. The updater still refreshes more frequently when TTL is short.
+	maxBootstrapTTL = 3600
 )
 
 var (
 	errNoAddrInResp = errors.New("resp does not have ip address")
+	errInvalidResp  = errors.New("invalid bootstrap response")
 )
 
 func New(
@@ -51,22 +60,22 @@ func New(
 	bootstrapVer int, // 0,4,6
 	logger *zap.Logger, // not nil
 ) (*Bootstrap, error) {
-	dp := new(Bootstrap)
-	dp.fqdn = dns.Fqdn(host)
-	dp.port = port
+	sp := new(Bootstrap)
+	sp.fqdn = dns.Fqdn(host)
+	sp.port = port
 	if !bootstrapServer.IsValid() {
 		return nil, errors.New("invalid bootstrap server address")
 	}
-	dp.bootstrap = net.UDPAddrFromAddrPort(bootstrapServer)
+	sp.bootstrap = net.UDPAddrFromAddrPort(bootstrapServer)
 	qt, ok := bootstrapVer2Qt(bootstrapVer)
 	if !ok {
 		return nil, fmt.Errorf("invalid bootstrap version %d", bootstrapVer)
 	}
-	dp.qt = qt
-	dp.logger = logger
+	sp.qt = qt
+	sp.logger = logger
 
-	dp.readyNotify = make(chan struct{})
-	return dp, nil
+	sp.readyNotify = make(chan struct{})
+	return sp, nil
 }
 
 type Bootstrap struct {
@@ -76,11 +85,11 @@ type Bootstrap struct {
 	qt        uint16      // dns.TypeA or dns.TypeAAAA
 	logger    *zap.Logger // not nil
 
-	updating   atomic.Bool
-	nextUpdate time.Time
+	updating atomic.Bool
 
 	readyNotify chan struct{}
 	m           sync.Mutex
+	nextUpdate  time.Time
 	ready       bool
 	addrStr     string
 }
@@ -101,38 +110,49 @@ func (sp *Bootstrap) GetAddrPortStr(ctx context.Context) (string, error) {
 }
 
 func (sp *Bootstrap) tryUpdate() {
-	if sp.updating.CompareAndSwap(false, true) {
-		if time.Now().After(sp.nextUpdate) {
-			go func() {
-				defer sp.updating.Store(false)
-				ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-				defer cancel()
-				start := time.Now()
-				addr, ttl, err := sp.updateAddr(ctx)
-				if err != nil {
-					sp.logger.Check(zap.WarnLevel, "failed to update bootstrap addr").Write(
-						zap.String("fqdn", sp.fqdn),
-						zap.Error(err),
-					)
-					sp.nextUpdate = time.Now().Add(retryInterval)
-				} else {
-					updateInterval := time.Second * time.Duration(ttl)
-					if updateInterval < minimumUpdateInterval {
-						updateInterval = minimumUpdateInterval
-					}
-					sp.logger.Check(zap.DebugLevel, "bootstrap addr updated").Write(
-						zap.String("fqdn", sp.fqdn),
-						zap.Stringer("addr", addr),
-						zap.Duration("ttl", updateInterval),
-						zap.Duration("elapse", time.Since(start)),
-					)
-					sp.nextUpdate = time.Now().Add(updateInterval)
-				}
-			}()
-		} else {
-			sp.updating.Store(false)
-		}
+	if !sp.updating.CompareAndSwap(false, true) {
+		return
 	}
+
+	sp.m.Lock()
+	due := time.Now().After(sp.nextUpdate)
+	sp.m.Unlock()
+	if !due {
+		sp.updating.Store(false)
+		return
+	}
+
+	go func() {
+		defer sp.updating.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+		defer cancel()
+		start := time.Now()
+		addr, ttl, err := sp.updateAddr(ctx)
+		now := time.Now()
+		if err != nil {
+			sp.m.Lock()
+			sp.nextUpdate = now.Add(retryInterval)
+			sp.m.Unlock()
+			sp.logger.Check(zap.WarnLevel, "failed to update bootstrap addr").Write(
+				zap.String("fqdn", sp.fqdn),
+				zap.Error(err),
+			)
+			return
+		}
+		updateInterval := time.Second * time.Duration(ttl)
+		if updateInterval < minimumUpdateInterval {
+			updateInterval = minimumUpdateInterval
+		}
+		sp.m.Lock()
+		sp.nextUpdate = now.Add(updateInterval)
+		sp.m.Unlock()
+		sp.logger.Check(zap.DebugLevel, "bootstrap addr updated").Write(
+			zap.String("fqdn", sp.fqdn),
+			zap.Stringer("addr", addr),
+			zap.Duration("ttl", updateInterval),
+			zap.Duration("elapse", time.Since(start)),
+		)
+	}()
 }
 
 func (sp *Bootstrap) updateAddr(ctx context.Context) (netip.Addr, uint32, error) {
@@ -153,11 +173,10 @@ func (sp *Bootstrap) updateAddr(ctx context.Context) (netip.Addr, uint32, error)
 }
 
 func (sp *Bootstrap) resolve(ctx context.Context, qt uint16) (netip.Addr, uint32, error) {
-	const edns0UdpSize = 1200
-
 	q := new(dns.Msg)
 	q.SetQuestion(sp.fqdn, qt)
-	q.SetEdns0(edns0UdpSize, false)
+	q.SetEdns0(bootstrapUDPBufSize, false)
+	q.Id = randomDNSID()
 
 	c, err := net.DialUDP("udp", nil, sp.bootstrap)
 	if err != nil {
@@ -165,75 +184,181 @@ func (sp *Bootstrap) resolve(ctx context.Context, qt uint16) (netip.Addr, uint32
 	}
 	defer c.Close()
 
-	writeErrC := make(chan error, 1)
-	type res struct {
-		resp *dns.Msg
-		err  error
+	if _, err := dnsutils.WriteMsgToUDP(c, q); err != nil {
+		return netip.Addr{}, 0, fmt.Errorf("failed to write query, %w", err)
 	}
-	readResC := make(chan res, 1)
 
-	cancelWrite := make(chan struct{})
-	defer close(cancelWrite)
+	stopWrite := make(chan struct{})
+	defer close(stopWrite)
+	writeErrC := make(chan error, 1)
 	go func() {
-		if _, err := dnsutils.WriteMsgToUDP(c, q); err != nil {
-			writeErrC <- err
-			return
-		}
-
 		retryTicker := time.NewTicker(time.Second)
 		defer retryTicker.Stop()
 		for {
 			select {
-			case <-cancelWrite:
+			case <-stopWrite:
+				return
+			case <-ctx.Done():
 				return
 			case <-retryTicker.C:
 				if _, err := dnsutils.WriteMsgToUDP(c, q); err != nil {
-					writeErrC <- err
+					select {
+					case writeErrC <- err:
+					default:
+					}
 					return
 				}
 			}
 		}
 	}()
 
-	go func() {
-		m, _, err := dnsutils.ReadMsgFromUDP(c, edns0UdpSize)
-		readResC <- res{resp: m, err: err}
-	}()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(queryTimeout)
+	}
+	if err := c.SetReadDeadline(deadline); err != nil {
+		return netip.Addr{}, 0, fmt.Errorf("failed to set read deadline, %w", err)
+	}
 
-	select {
-	case <-ctx.Done():
-		return netip.Addr{}, 0, context.Cause(ctx)
-	case err := <-writeErrC:
-		return netip.Addr{}, 0, fmt.Errorf("failed to write query, %w", err)
-	case r := <-readResC:
-		resp := r.resp
-		err := r.err
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return netip.Addr{}, 0, context.Cause(ctx)
+		}
+		select {
+		case err := <-writeErrC:
+			return netip.Addr{}, 0, fmt.Errorf("failed to write query, %w", err)
+		default:
+		}
+
+		resp, _, err := dnsutils.ReadMsgFromUDP(c, bootstrapUDPBufSize)
 		if err != nil {
-			return netip.Addr{}, 0, fmt.Errorf("failed to read resp, %w", err)
-		}
-
-		for _, v := range resp.Answer {
-			var ip net.IP
-			var ttl uint32
-			switch rr := v.(type) {
-			case *dns.A:
-				ip = rr.A
-				ttl = rr.Hdr.Ttl
-			case *dns.AAAA:
-				ip = rr.AAAA
-				ttl = rr.Hdr.Ttl
+			if ctx.Err() != nil {
+				return netip.Addr{}, 0, context.Cause(ctx)
+			}
+			select {
+			case writeErr := <-writeErrC:
+				return netip.Addr{}, 0, fmt.Errorf("failed to write query, %w", writeErr)
 			default:
-				continue
 			}
-			addr, ok := netip.AddrFromSlice(ip)
-			if ok {
-				return addr, ttl, nil
+			if lastErr != nil {
+				return netip.Addr{}, 0, fmt.Errorf("failed to read bootstrap resp: %w (last rejected resp: %v)", err, lastErr)
 			}
+			return netip.Addr{}, 0, fmt.Errorf("failed to read bootstrap resp, %w", err)
 		}
 
-		// No ip addr in resp.
+		addr, ttl, err := sp.validateResp(q, qt, resp)
+		if err == nil {
+			return addr, ttl, nil
+		}
+		if errors.Is(err, errInvalidResp) {
+			lastErr = err
+			continue
+		}
+		return netip.Addr{}, 0, err
+	}
+}
+
+func (sp *Bootstrap) validateResp(q *dns.Msg, qt uint16, resp *dns.Msg) (netip.Addr, uint32, error) {
+	if resp == nil {
+		return netip.Addr{}, 0, fmt.Errorf("%w: nil message", errInvalidResp)
+	}
+	if !resp.Response {
+		return netip.Addr{}, 0, fmt.Errorf("%w: QR bit is not set", errInvalidResp)
+	}
+	if resp.Id != q.Id {
+		return netip.Addr{}, 0, fmt.Errorf("%w: transaction ID mismatch", errInvalidResp)
+	}
+	if resp.Opcode != q.Opcode {
+		return netip.Addr{}, 0, fmt.Errorf("%w: opcode mismatch", errInvalidResp)
+	}
+	if len(resp.Question) != 1 {
+		return netip.Addr{}, 0, fmt.Errorf("%w: expected one question", errInvalidResp)
+	}
+	gotQ := resp.Question[0]
+	wantQ := q.Question[0]
+	if !strings.EqualFold(dns.Fqdn(gotQ.Name), dns.Fqdn(wantQ.Name)) {
+		return netip.Addr{}, 0, fmt.Errorf("%w: question name mismatch", errInvalidResp)
+	}
+	if gotQ.Qtype != wantQ.Qtype || gotQ.Qclass != wantQ.Qclass {
+		return netip.Addr{}, 0, fmt.Errorf("%w: question type or class mismatch", errInvalidResp)
+	}
+	if resp.Rcode != dns.RcodeSuccess {
 		return netip.Addr{}, 0, errNoAddrInResp
 	}
+
+	// Follow a CNAME chain in the answer section. Only records owned by the
+	// queried name or by a CNAME target reachable from it are trusted.
+	allowed := map[string]struct{}{
+		strings.ToLower(dns.Fqdn(sp.fqdn)): {},
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, rr := range resp.Answer {
+			cname, ok := rr.(*dns.CNAME)
+			if !ok {
+				continue
+			}
+			owner := strings.ToLower(dns.Fqdn(cname.Hdr.Name))
+			if _, ok := allowed[owner]; !ok {
+				continue
+			}
+			target := strings.ToLower(dns.Fqdn(cname.Target))
+			if _, ok := allowed[target]; !ok {
+				allowed[target] = struct{}{}
+				changed = true
+			}
+		}
+	}
+
+	for _, rr := range resp.Answer {
+		switch v := rr.(type) {
+		case *dns.A:
+			if qt != dns.TypeA {
+				continue
+			}
+			if _, ok := allowed[strings.ToLower(dns.Fqdn(v.Hdr.Name))]; !ok {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(v.A)
+			if !ok {
+				continue
+			}
+			addr = addr.Unmap()
+			if addr.Is4() {
+				return addr, clampBootstrapTTL(v.Hdr.Ttl), nil
+			}
+		case *dns.AAAA:
+			if qt != dns.TypeAAAA {
+				continue
+			}
+			if _, ok := allowed[strings.ToLower(dns.Fqdn(v.Hdr.Name))]; !ok {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(v.AAAA)
+			if !ok || !addr.Is6() || addr.Is4In6() {
+				continue
+			}
+			return addr, clampBootstrapTTL(v.Hdr.Ttl), nil
+		}
+	}
+
+	return netip.Addr{}, 0, errNoAddrInResp
+}
+
+func clampBootstrapTTL(ttl uint32) uint32 {
+	if ttl > maxBootstrapTTL {
+		return maxBootstrapTTL
+	}
+	return ttl
+}
+
+func randomDNSID() uint16 {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return binary.BigEndian.Uint16(b[:])
+	}
+	return dns.Id()
 }
 
 func bootstrapVer2Qt(ver int) (uint16, bool) {
