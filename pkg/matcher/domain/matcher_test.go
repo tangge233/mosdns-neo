@@ -20,7 +20,10 @@
 package domain
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -197,4 +200,204 @@ func Test_RegexMatcher(t *testing.T) {
 
 	expr = "*"
 	add(expr, nil, true)
+}
+
+func TestKeywordMatcherOrderAndThreshold(t *testing.T) {
+	// Exercise the slice backend (below threshold), the exact boundary, and
+	// the Aho-Corasick backend (above threshold).
+	for _, n := range []int{8, keywordACThreshold, keywordACThreshold + 8} {
+		t.Run(fmt.Sprintf("rules_%d", n), func(t *testing.T) {
+			m := NewKeywordMatcher[string]()
+			for i := range n {
+				kw := fmt.Sprintf("kw%03dunique", i)
+				if err := m.Add(kw, kw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Add("ads", "first"); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Add("adsystem", "second"); err != nil {
+				t.Fatal(err)
+			}
+			// Both patterns match; the earliest inserted one must win for
+			// both backends.
+			if v, ok := m.Match("sub.adsystem.example"); !ok || v != "first" {
+				t.Fatalf("overlap match = (%v, %v), want (first, true)", v, ok)
+			}
+			for i := range n {
+				kw := fmt.Sprintf("kw%03dunique", i)
+				if v, ok := m.Match("x." + kw + ".example"); !ok || v != kw {
+					t.Fatalf("keyword %s match = (%v, %v)", kw, v, ok)
+				}
+			}
+			if _, ok := m.Match("api.service.example"); ok {
+				t.Fatal("unexpected match")
+			}
+			// Updating the value invalidates snapshots for both backends.
+			if err := m.Add("ads", "updated"); err != nil {
+				t.Fatal(err)
+			}
+			if v, ok := m.Match("sub.adsystem.example"); !ok || v != "updated" {
+				t.Fatalf("updated match = (%v, %v), want (updated, true)", v, ok)
+			}
+			if got, want := m.Len(), n+2; got != want {
+				t.Fatalf("Len() = %d, want %d", got, want)
+			}
+		})
+	}
+
+	// Empty keyword matches every domain, but an earlier rule still wins.
+	for _, emptyFirst := range []bool{false, true} {
+		m := NewKeywordMatcher[string]()
+		if emptyFirst {
+			m.Add("", "empty")
+			m.Add("example", "example")
+		} else {
+			m.Add("example", "example")
+			m.Add("", "empty")
+		}
+		want := "example"
+		if emptyFirst {
+			want = "empty"
+		}
+		if v, ok := m.Match("example.com"); !ok || v != want {
+			t.Fatalf("emptyFirst=%v: match = (%v, %v), want (%s, true)", emptyFirst, v, ok, want)
+		}
+		if v, ok := m.Match("other.com"); !ok || v != "empty" {
+			t.Fatalf("emptyFirst=%v: empty pattern match = (%v, %v)", emptyFirst, v, ok)
+		}
+	}
+}
+
+func TestRegexMatcherOrderAndCache(t *testing.T) {
+	m := NewRegexMatcher[string]()
+	if err := m.Add("^ads", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add("ads$", "second"); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := m.Match("ads"); !ok || v != "first" {
+		t.Fatalf("overlap match = (%v, %v), want (first, true)", v, ok)
+	}
+	if err := m.Add("^ads", "updated"); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := m.Match("ads"); !ok || v != "updated" {
+		t.Fatalf("updated match = (%v, %v), want (updated, true)", v, ok)
+	}
+	if v, ok := m.Match("x.ads"); !ok || v != "second" {
+		t.Fatalf("second pattern match = (%v, %v), want (second, true)", v, ok)
+	}
+
+	// Fill the direct-mapped cache with many distinct names and verify hits
+	// and collisions still return the correct result.
+	for i := range 3000 {
+		name := fmt.Sprintf("host%04d.example.org", i)
+		if _, ok := m.Match(name); ok {
+			t.Fatalf("unexpected match for %s", name)
+		}
+		if _, ok := m.Match(name); ok {
+			t.Fatalf("unexpected cached match for %s", name)
+		}
+	}
+	if v, ok := m.Match("ads"); !ok || v != "updated" {
+		t.Fatalf("final match = (%v, %v), want (updated, true)", v, ok)
+	}
+}
+
+func TestMatchersConcurrentAddAndMatch(t *testing.T) {
+	kw := NewKeywordMatcher[string]()
+	if err := kw.Add("stable", "stable"); err != nil {
+		t.Fatal(err)
+	}
+	re := NewRegexMatcher[string]()
+	if err := re.Add("^stable\\.example$", "stable"); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if v, ok := kw.Match("stable.example"); !ok || v != "stable" {
+					t.Errorf("keyword match = (%v, %v)", v, ok)
+					return
+				}
+				if v, ok := re.Match("stable.example"); !ok || v != "stable" {
+					t.Errorf("regex match = (%v, %v)", v, ok)
+					return
+				}
+			}
+		}()
+	}
+
+	for i := range 100 {
+		if err := kw.Add(fmt.Sprintf("extra%03d", i), "extra"); err != nil {
+			t.Error(err)
+		}
+		if err := re.Add(fmt.Sprintf("^extra%03d\\.example$", i), "extra"); err != nil {
+			t.Error(err)
+		}
+		// Ensure rebuilds happen concurrently with Matches.
+		if i%10 == 0 {
+			kw.Match("stable.example")
+			re.Match("stable.example")
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestKeywordMatcherMatchesBruteForce(t *testing.T) {
+	patterns := []string{
+		"ads", "ad", "adsystem", ".", "tracker", "track", "ck", "er",
+		"example", "ample", "com", "c", "o", "m", "a", "bc", "abc",
+		"cn", "sub.example", "s", "ub", "b", "x", "yz", "xyz", "zz",
+	}
+	for range 20 {
+		patterns = append(patterns, fmt.Sprintf("filler%02dxyz", len(patterns)))
+	}
+	qnames := []string{
+		"sub.adsystem.example.com",
+		"api.service.example.org",
+		"tracker123.example.com",
+		"a.bc.com",
+		"zz.xyz.cn",
+		"no-match.invalid",
+		"",
+	}
+
+	m := NewKeywordMatcher[string]()
+	bruteForce := func(s string) (string, bool) {
+		s = NormalizeDomain(s)
+		for _, p := range patterns {
+			norm := NormalizeDomain(p)
+			if strings.Contains(s, norm) {
+				return norm, true
+			}
+		}
+		return "", false
+	}
+	for _, p := range patterns {
+		if err := m.Add(p, NormalizeDomain(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range qnames {
+		wantV, wantOK := bruteForce(q)
+		gotV, gotOK := m.Match(q)
+		if gotOK != wantOK || (gotOK && gotV != wantV) {
+			t.Fatalf("Match(%q) = (%q, %v), want (%q, %v)", q, gotV, gotOK, wantV, wantOK)
+		}
+	}
 }
