@@ -53,16 +53,31 @@ const (
 	AlgorithmRandom   = "random"
 	AlgorithmSerial   = "serial"
 	AlgorithmParallel = "parallel"
-	AlgorithmWeighted = "weighted"
+
+	AlgorithmRTTWeighted         = "rtt_weighted"
+	AlgorithmSuccessRateWeighted = "success_rate_weighted"
+	AlgorithmSmartWeighted       = "smart_weighted"
 
 	defaultParallelConcurrent = 3
+	defaultLearningRate       = 0.2
+	defaultConcurrentWhenLow  = 1
+	defaultLowWeightRatio     = 0.5
 	queryTimeout              = time.Second * 5
 )
 
+// AlgorithmArgs holds parameters for the selected algorithm. Fields that do not
+// apply to that algorithm are ignored.
+type AlgorithmArgs struct {
+	Concurrent        *int     `yaml:"concurrent"`          // parallel only, >0, default 3
+	LearningRate      *float64 `yaml:"learning_rate"`       // weighted only, (0,1], default 0.2
+	ConcurrentWhenLow *int     `yaml:"concurrent_when_low"` // weighted only, >=0, default 1; 0 disables hedging
+	LowWeightRatio    *float64 `yaml:"low_weight_ratio"`    // weighted only, (0,1], default 0.5
+}
+
 type Args struct {
-	Upstreams  []UpstreamConfig `yaml:"upstreams"`
-	Concurrent int              `yaml:"concurrent"`
-	Algorithm  string           `yaml:"algorithm"` // random(default)|serial|parallel|weighted
+	Upstreams     []UpstreamConfig `yaml:"upstreams"`
+	Algorithm     string           `yaml:"algorithm"` // random(default)|serial|parallel|rtt_weighted|success_rate_weighted|smart_weighted
+	AlgorithmArgs *AlgorithmArgs   `yaml:"algorithm_args"`
 
 	// Global options.
 	Socks5        string `yaml:"socks5"`
@@ -113,11 +128,19 @@ var _ sequence.QuickConfigurableExec = (*Forward)(nil)
 
 type Forward struct {
 	args         *Args
-	algorithm    string
-	parallel     int
+	selection    selectionConfig
+	rnd          func() float64 // nil means rand.Float64; overridable for deterministic tests.
 	logger       *zap.Logger
 	us           []*upstreamWrapper
 	tag2Upstream map[string]*upstreamWrapper // for fast tag lookup only.
+}
+
+type selectionConfig struct {
+	algorithm         string
+	parallel          int
+	learningRate      float64
+	concurrentWhenLow int
+	lowWeightRatio    float64
 }
 
 type Opts struct {
@@ -126,31 +149,63 @@ type Opts struct {
 	Manager    *coremain.MosdnsNeo
 }
 
-func normalizeSelection(algorithm string, concurrent int) (string, int, error) {
-	if concurrent < 0 {
-		return "", 0, fmt.Errorf("invalid concurrent %d: must be >= 0", concurrent)
-	}
+// normalizeSelection resolves the effective selection configuration. Fields in
+// algorithm_args that do not apply to the selected algorithm are ignored.
+func normalizeSelection(algorithm string, aa *AlgorithmArgs) (selectionConfig, error) {
 	algorithm = strings.ToLower(strings.TrimSpace(algorithm))
 	if algorithm == "" {
-		if concurrent > 0 {
-			algorithm = AlgorithmParallel
-		} else {
-			algorithm = AlgorithmRandom
-		}
+		algorithm = AlgorithmRandom
 	}
 	switch algorithm {
-	case AlgorithmRandom, AlgorithmSerial, AlgorithmWeighted:
-		if concurrent > 0 {
-			return "", 0, errors.New("concurrent is only valid for parallel algorithm")
-		}
-		return algorithm, 0, nil
+	case AlgorithmRandom, AlgorithmSerial:
+		return selectionConfig{algorithm: algorithm, learningRate: defaultLearningRate}, nil
 	case AlgorithmParallel:
-		if concurrent == 0 {
-			concurrent = defaultParallelConcurrent
+		cfg := selectionConfig{
+			algorithm:    algorithm,
+			parallel:     defaultParallelConcurrent,
+			learningRate: defaultLearningRate,
 		}
-		return algorithm, concurrent, nil
+		if aa != nil && aa.Concurrent != nil {
+			v := *aa.Concurrent
+			if v <= 0 {
+				return selectionConfig{}, fmt.Errorf("invalid algorithm_args concurrent %d: must be > 0", v)
+			}
+			cfg.parallel = v
+		}
+		return cfg, nil
+	case AlgorithmRTTWeighted, AlgorithmSuccessRateWeighted, AlgorithmSmartWeighted:
+		cfg := selectionConfig{
+			algorithm:         algorithm,
+			learningRate:      defaultLearningRate,
+			concurrentWhenLow: defaultConcurrentWhenLow,
+			lowWeightRatio:    defaultLowWeightRatio,
+		}
+		if aa != nil {
+			if aa.LearningRate != nil {
+				v := *aa.LearningRate
+				if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1 {
+					return selectionConfig{}, fmt.Errorf("invalid algorithm_args learning_rate %v: must be in (0, 1]", v)
+				}
+				cfg.learningRate = v
+			}
+			if aa.ConcurrentWhenLow != nil {
+				v := *aa.ConcurrentWhenLow
+				if v < 0 {
+					return selectionConfig{}, fmt.Errorf("invalid algorithm_args concurrent_when_low %d: must be >= 0", v)
+				}
+				cfg.concurrentWhenLow = v
+			}
+			if aa.LowWeightRatio != nil {
+				v := *aa.LowWeightRatio
+				if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1 {
+					return selectionConfig{}, fmt.Errorf("invalid algorithm_args low_weight_ratio %v: must be in (0, 1]", v)
+				}
+				cfg.lowWeightRatio = v
+			}
+		}
+		return cfg, nil
 	default:
-		return "", 0, fmt.Errorf("invalid algorithm %q", algorithm)
+		return selectionConfig{}, fmt.Errorf("invalid algorithm %q", algorithm)
 	}
 }
 
@@ -164,15 +219,14 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 		opt.Logger = zap.NewNop()
 	}
 
-	algorithm, parallel, err := normalizeSelection(args.Algorithm, args.Concurrent)
+	selection, err := normalizeSelection(args.Algorithm, args.AlgorithmArgs)
 	if err != nil {
 		return nil, err
 	}
 
 	f := &Forward{
 		args:         args,
-		algorithm:    algorithm,
-		parallel:     parallel,
+		selection:    selection,
 		logger:       opt.Logger,
 		tag2Upstream: make(map[string]*upstreamWrapper),
 	}
@@ -390,11 +444,15 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	}()
 
 	candidates := append([]*upstreamWrapper(nil), us...)
-	switch f.algorithm {
+	switch f.selection.algorithm {
 	case AlgorithmSerial:
 		return st.runSerial(candidates)
-	case AlgorithmWeighted:
-		return st.runWeighted(candidates)
+	case AlgorithmRTTWeighted:
+		return st.runWeighted(candidates, weightByRTT)
+	case AlgorithmSuccessRateWeighted:
+		return st.runWeighted(candidates, weightBySuccessRate)
+	case AlgorithmSmartWeighted:
+		return st.runWeighted(candidates, weightBySmart)
 	case AlgorithmParallel:
 		shuffleUpstreams(candidates)
 		return st.runParallel(candidates)

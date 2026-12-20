@@ -44,8 +44,11 @@ func echoReply(mutate func(*dns.Msg)) func(context.Context, []byte) (*[]byte, er
 
 func newTestForward(us ...upstream.Upstream) *Forward {
 	f := &Forward{
-		args:         &Args{},
-		algorithm:    AlgorithmRandom,
+		args: &Args{},
+		selection: selectionConfig{
+			algorithm:    AlgorithmRandom,
+			learningRate: defaultLearningRate,
+		},
 		logger:       zap.NewNop(),
 		tag2Upstream: make(map[string]*upstreamWrapper),
 	}

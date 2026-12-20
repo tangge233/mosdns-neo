@@ -4,8 +4,11 @@
 - tag: forward_main
   type: forward
   args:
-    algorithm: weighted        # random(默认) | serial | parallel | weighted；省略时 concurrent>0 则为 parallel，否则 random
-    concurrent: 3              # 仅 parallel 有效；parallel 且省略时默认 3
+    algorithm: smart_weighted  # random(默认) | serial | parallel | rtt_weighted | success_rate_weighted | smart_weighted；省略时默认 random
+    algorithm_args:            # 仅传递当前 algorithm 的参数；不适用于该算法的字段会被忽略
+      learning_rate: 0.2       # 加权算法，(0,1]，默认 0.2
+      concurrent_when_low: 1   # 加权算法，>=0，默认 1；0 表示关闭对冲
+      low_weight_ratio: 0.5    # 加权算法，(0,1]，默认 0.5
     # 以下为全局默认值，可被单个 upstream 覆盖
     socks5: "127.0.0.1:1080"
     so_mark: 255
@@ -66,10 +69,33 @@ Bootstrap 说明：当上游 host 是域名时生效；解析结果按 TTL 更�
 | --- | --- |
 | `random`（默认） | 随机打乱上游顺序后按顺序串行尝试，直到获得可用响应。 |
 | `serial` | 按配置顺序串行尝试。 |
-| `parallel` | 打乱后同时最多发起 `concurrent` 个请求，采用第一个返回的可用响应（NOERROR 或 NXDOMAIN）。 |
-| `weighted` | 按每个上游的内存 EWMA 延迟与连续失败次数计算权重随机选择，失败后继续尝试其他上游。 |
+| `parallel` | 打乱后同时最多发起 `algorithm_args.concurrent` 个请求，采用第一个返回的可用响应（NOERROR 或 NXDOMAIN）。 |
+| `rtt_weighted` | 按每个上游的 EWMA 延迟权重随机选择；低权重时按需对冲并发备用请求，失败后继续尝试其他上游。 |
+| `success_rate_weighted` | 按每个上游的 EWMA 成功率权重随机选择；低权重时按需对冲并发备用请求，失败后继续尝试其他上游。 |
+| `smart_weighted` | 按延迟权重与成功率权重的乘积随机选择；低权重时按需对冲并发备用请求，失败后继续尝试其他上游。 |
 
-- `concurrent` 只能与 `parallel` 一起使用；其他算法指定 `concurrent > 0` 会启动失败。
+- 旧的 `algorithm: weighted` 已移除（破坏性配置变更），不再作为别名；请改用 `rtt_weighted`、`success_rate_weighted` 或 `smart_weighted`。
+- 原顶层 `concurrent` 配置已移除（破坏性配置变更），请迁移到 `parallel` 的 `algorithm_args.concurrent`。
+- `algorithm` 字段是算法选择的唯一依据，省略或为空时固定使用 `random`；`algorithm_args` 只提供参数，不参与算法推断。
+- `algorithm_args` 承载当前 `algorithm` 所需的参数：`parallel` 使用 `concurrent`（默认 3），三个加权算法使用 `learning_rate`、`concurrent_when_low`、`low_weight_ratio`，`random`/`serial` 不使用任何参数。不适用于当前算法的字段会被忽略（例如加权算法下写 `concurrent` 不生效也不报错）；省略的字段使用默认值；当前算法适用参数的非法取值会导致启动失败。
+
+**`algorithm_args` 参数**：
+
+| 参数 | 适用算法 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `concurrent` | `parallel` | `3` | 同时发起的请求数，必须 `> 0`。 |
+| `learning_rate` | 三个加权算法 | `0.2` | EWMA 更新系数 α，取值范围 `(0, 1]`。 |
+| `concurrent_when_low` | 三个加权算法 | `1` | 触发对冲时额外并发发起的备用上游数量（取当前可用上游中权重最高者）；`>= 0`，`0` 表示关闭对冲。 |
+| `low_weight_ratio` | 三个加权算法 | `0.5` | 主选权重 `<= low_weight_ratio × 当前可用最高权重` 时触发对冲；取值范围 `(0, 1]`。 |
+
+**加权算法统计与权重**（内存态，进程重启后重置）：
+
+- RTT EWMA：首次成功直接以样本初始化，此后按 `α × 新样本 + (1-α) × 旧值` 更新；默认 `α = 0.2`。失败不改变 RTT。
+- 成功率 EWMA：初始先验为 `1.0`；成功记 `1`、失败记 `0`，按 `α × 结果 + (1-α) × 旧值` 更新。
+- 延迟权重：`minRTT / ewmaRTT`（无 RTT 样本的上游取 `1`，即乐观探索）。
+- 成功率权重：`max(successRate, 0.01)`（无记录的上游取 `1`）。
+- `smart_weighted` 的权重为延迟权重与成功率权重的乘积。
+- 对冲：加权算法先按权重随机选出主上游；若主选权重 `<= low_weight_ratio × 当前可用最高权重`，则同时向最多 `concurrent_when_low` 个权重最高的其他未尝试上游发起请求（权重相同按配置顺序），采纳首个可用响应，其余请求随查询取消。主选权重高于该比例时不发起备用请求。
 - 可用响应定义为 `Rcode == NOERROR` 或 `NXDOMAIN`；其他 rcode 视为失败并尝试下一个上游，若所有上游都未返回可用响应，则返回最后一个收到的响应；全部网络失败时返回错误（入口表现为 SERVFAIL）。
 - 每次查询整体受 5 秒超时约束；所有上游都被限速时会在截止时间内等待令牌，超时则失败。
 - 上游响应会校验事务 ID、QR、opcode、question 等，非法响应按失败处理并记录日志。

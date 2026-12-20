@@ -56,7 +56,8 @@ plugins:
     type: forward
     args:
       algorithm: parallel
-      concurrent: 2
+      algorithm_args:
+        concurrent: 2
       upstreams:
         - tag: ali
           addr: udp://223.5.5.5
@@ -68,7 +69,11 @@ plugins:
   - tag: forward_intl
     type: forward
     args:
-      algorithm: weighted
+      algorithm: smart_weighted
+      algorithm_args:
+        learning_rate: 0.2
+        concurrent_when_low: 1
+        low_weight_ratio: 0.5
       upstreams:
         - tag: cloudflare
           addr: https://1.1.1.1/dns-query

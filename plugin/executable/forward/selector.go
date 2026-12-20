@@ -24,6 +24,7 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"sort"
 	"sync"
 	"time"
 
@@ -201,7 +202,7 @@ func (st *exchangeState) launch(u *upstreamWrapper) {
 		if !canceledByCaller {
 			switch {
 			case err != nil:
-				u.stats.recordFailure()
+				u.stats.recordFailure(st.f.selection.learningRate)
 				st.f.logger.Warn(
 					"upstream error",
 					zap.Uint32("uqid", st.uqid),
@@ -212,9 +213,9 @@ func (st *exchangeState) launch(u *upstreamWrapper) {
 					zap.Error(err),
 				)
 			case r != nil && (r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError):
-				u.stats.recordSuccess(elapsed)
+				u.stats.recordSuccess(elapsed, st.f.selection.learningRate)
 			default:
-				u.stats.recordFailure()
+				u.stats.recordFailure(st.f.selection.learningRate)
 			}
 		}
 
@@ -282,38 +283,64 @@ func (st *exchangeState) runSerial(candidates []*upstreamWrapper) (*dns.Msg, err
 	}
 }
 
-func pickWeighted(candidates []*upstreamWrapper, rnd func() float64) *upstreamWrapper {
-	if len(candidates) == 0 {
-		return nil
+type weightedKind int
+
+const (
+	weightByRTT weightedKind = iota
+	weightBySuccessRate
+	weightBySmart
+)
+
+// minSuccessWeight keeps a previously failed upstream selectable so it can recover.
+const minSuccessWeight = 0.01
+
+// candidateWeights computes selection weights in (0,1] for each candidate.
+// Unknown RTT and unknown success rate are treated optimistically as 1.
+func candidateWeights(candidates []*upstreamWrapper, kind weightedKind) []float64 {
+	snapshots := make([]statsSnapshot, len(candidates))
+	var minRTT time.Duration
+	for i, u := range candidates {
+		s := u.stats.snapshot()
+		snapshots[i] = s
+		if s.rtt > 0 && (minRTT == 0 || s.rtt < minRTT) {
+			minRTT = s.rtt
+		}
 	}
+	weights := make([]float64, len(candidates))
+	for i, s := range snapshots {
+		latency := 1.0
+		if s.rtt > 0 && minRTT > 0 {
+			latency = float64(minRTT) / float64(s.rtt)
+		}
+		success := 1.0
+		if s.outcomes > 0 {
+			success = s.successRate
+			if success < minSuccessWeight {
+				success = minSuccessWeight
+			}
+		}
+		switch kind {
+		case weightByRTT:
+			weights[i] = latency
+		case weightBySuccessRate:
+			weights[i] = success
+		case weightBySmart:
+			weights[i] = latency * success
+		}
+	}
+	return weights
+}
+
+func pickWeightedIndex(weights []float64, rnd func() float64) int {
 	if rnd == nil {
 		rnd = rand.Float64
 	}
-	weights := make([]float64, len(candidates))
-	var knownSum float64
-	var knownCount int
-	for i, u := range candidates {
-		w := u.stats.weight()
-		weights[i] = w
-		if w > 0 {
-			knownSum += w
-			knownCount++
-		}
-	}
-	unknownWeight := 1.0
-	if knownCount > 0 {
-		unknownWeight = knownSum / float64(knownCount)
-	}
 	var total float64
-	for i, w := range weights {
-		if w <= 0 {
-			w = unknownWeight
-		}
-		weights[i] = w
+	for _, w := range weights {
 		total += w
 	}
 	if total <= 0 {
-		return candidates[0]
+		return 0
 	}
 	x := rnd() * total
 	if x < 0 {
@@ -322,54 +349,98 @@ func pickWeighted(candidates []*upstreamWrapper, rnd func() float64) *upstreamWr
 	for i, w := range weights {
 		x -= w
 		if x < 0 {
-			return candidates[i]
+			return i
 		}
 	}
-	return candidates[len(candidates)-1]
+	return len(weights) - 1
 }
 
-func (st *exchangeState) runWeighted(candidates []*upstreamWrapper) (*dns.Msg, error) {
+// hedgeExtras returns up to the configured number of highest-weight candidates
+// (excluding primary) when primary's weight is low relative to the best
+// available candidate. Ties keep candidate order.
+func (st *exchangeState) hedgeExtras(weights []float64, primary int) []int {
+	count := st.f.selection.concurrentWhenLow
+	if count <= 0 || len(weights) <= 1 {
+		return nil
+	}
+	var maxWeight float64
+	for _, w := range weights {
+		if w > maxWeight {
+			maxWeight = w
+		}
+	}
+	if weights[primary] > st.f.selection.lowWeightRatio*maxWeight {
+		return nil
+	}
+	order := make([]int, 0, len(weights)-1)
+	for i := range weights {
+		if i != primary {
+			order = append(order, i)
+		}
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		return weights[order[a]] > weights[order[b]]
+	})
+	if len(order) > count {
+		order = order[:count]
+	}
+	return order
+}
+
+func (st *exchangeState) runWeighted(candidates []*upstreamWrapper, kind weightedKind) (*dns.Msg, error) {
 	untried := make([]bool, len(candidates))
 	for i := range untried {
 		untried[i] = true
 	}
 	remaining := len(candidates)
-	available := make([]*upstreamWrapper, 0, len(candidates))
+	inFlight := 0
+	availableIdx := make([]int, 0, len(candidates))
+	availableUs := make([]*upstreamWrapper, 0, len(candidates))
 
 	for {
 		if st.callerCtx.Err() != nil {
 			return nil, context.Cause(st.callerCtx)
 		}
-		if remaining == 0 {
+		if inFlight == 0 && remaining == 0 {
 			return st.finalResult()
 		}
 
-		now := time.Now()
-		available = available[:0]
-		for i, u := range candidates {
-			if untried[i] && waitDelay(u, now) == 0 {
-				available = append(available, u)
+		if inFlight == 0 {
+			now := time.Now()
+			availableIdx = availableIdx[:0]
+			availableUs = availableUs[:0]
+			for i, u := range candidates {
+				if untried[i] && waitDelay(u, now) == 0 {
+					availableIdx = append(availableIdx, i)
+					availableUs = append(availableUs, u)
+				}
 			}
-		}
-		if len(available) == 0 {
-			if err := st.waitForLimit(candidates, untried); err != nil {
-				return nil, err
+			if len(availableIdx) == 0 {
+				if err := st.waitForLimit(candidates, untried); err != nil {
+					return nil, err
+				}
+				continue
 			}
-			continue
-		}
 
-		u := pickWeighted(available, nil)
-		if !tryAcquire(u, now) {
-			continue
-		}
-		for i, c := range candidates {
-			if c == u && untried[i] {
-				untried[i] = false
+			weights := candidateWeights(availableUs, kind)
+			primary := pickWeightedIndex(weights, st.f.rnd)
+			if !tryAcquire(availableUs[primary], now) {
+				continue
+			}
+			launchAt := func(pos int) {
+				idx := availableIdx[pos]
+				untried[idx] = false
 				remaining--
-				break
+				inFlight++
+				st.launch(availableUs[pos])
+			}
+			launchAt(primary)
+			for _, pos := range st.hedgeExtras(weights, primary) {
+				if tryAcquire(availableUs[pos], now) {
+					launchAt(pos)
+				}
 			}
 		}
-		st.launch(u)
 
 		if st.callerCtx.Err() != nil {
 			return nil, context.Cause(st.callerCtx)
@@ -378,6 +449,7 @@ func (st *exchangeState) runWeighted(candidates []*upstreamWrapper) (*dns.Msg, e
 		case <-st.callerCtx.Done():
 			return nil, context.Cause(st.callerCtx)
 		case ar := <-st.resCh:
+			inFlight--
 			if r, ok := st.acceptResult(ar); ok {
 				return r, nil
 			}
@@ -391,7 +463,7 @@ func (st *exchangeState) runParallel(candidates []*upstreamWrapper) (*dns.Msg, e
 		untried[i] = true
 	}
 	remaining := len(candidates)
-	limit := st.f.parallel
+	limit := st.f.selection.parallel
 	if limit <= 0 {
 		limit = defaultParallelConcurrent
 	}

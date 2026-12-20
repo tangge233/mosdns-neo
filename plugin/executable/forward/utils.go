@@ -147,41 +147,56 @@ func copyPayload(b *[]byte) *[]byte {
 	return bc
 }
 
-// upstreamStats 保存单个 upstream 的内存延迟统计，进程重启后重置。
+// upstreamStats 保存单个 upstream 的内存统计，进程重启后重置。
 type upstreamStats struct {
-	mu             sync.Mutex
-	latencyEWMA    time.Duration // 0 = 尚无成功样本
-	successSamples uint64
-	failStreak     uint32
+	mu          sync.Mutex
+	rttEWMA     time.Duration // 0 = 尚无成功样本
+	successRate float64       // EWMA 成功概率，(0,1]
+	outcomes    uint64        // 已记录的成功+失败次数
 }
 
-func (s *upstreamStats) recordSuccess(sample time.Duration) {
+type statsSnapshot struct {
+	rtt         time.Duration
+	successRate float64
+	outcomes    uint64
+}
+
+func (s *upstreamStats) snapshot() statsSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return statsSnapshot{rtt: s.rttEWMA, successRate: s.successRate, outcomes: s.outcomes}
+}
+
+func (s *upstreamStats) recordSuccess(sample time.Duration, alpha float64) {
 	if sample < time.Nanosecond {
 		sample = time.Nanosecond
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.successSamples == 0 {
-		s.latencyEWMA = sample
+	if s.rttEWMA == 0 {
+		s.rttEWMA = sample
 	} else {
-		s.latencyEWMA = (sample + 4*s.latencyEWMA) / 5
+		ewma := time.Duration(math.Round(alpha*float64(sample) + (1-alpha)*float64(s.rttEWMA)))
+		if ewma < time.Nanosecond {
+			ewma = time.Nanosecond
+		}
+		s.rttEWMA = ewma
 	}
-	s.successSamples++
-	s.failStreak = 0
+	if s.outcomes == 0 {
+		s.successRate = 1
+	} else {
+		s.successRate = alpha + (1-alpha)*s.successRate
+	}
+	s.outcomes++
 }
 
-func (s *upstreamStats) recordFailure() {
+func (s *upstreamStats) recordFailure(alpha float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failStreak++
-}
-
-func (s *upstreamStats) weight() float64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.latencyEWMA <= 0 {
-		return 0
+	old := 1.0
+	if s.outcomes != 0 {
+		old = s.successRate
 	}
-	base := 1 / math.Max(s.latencyEWMA.Seconds(), 0.001)
-	return base / float64(1+s.failStreak)
+	s.successRate = (1 - alpha) * old
+	s.outcomes++
 }

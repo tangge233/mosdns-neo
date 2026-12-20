@@ -24,9 +24,14 @@ func newTestQuery() *query_context.Context {
 
 func newSelectorForward(algorithm string, parallel int, ws ...*upstreamWrapper) *Forward {
 	return &Forward{
-		args:         &Args{},
-		algorithm:    algorithm,
-		parallel:     parallel,
+		args: &Args{},
+		selection: selectionConfig{
+			algorithm:         algorithm,
+			parallel:          parallel,
+			learningRate:      defaultLearningRate,
+			concurrentWhenLow: defaultConcurrentWhenLow,
+			lowWeightRatio:    defaultLowWeightRatio,
+		},
 		logger:       zap.NewNop(),
 		us:           ws,
 		tag2Upstream: make(map[string]*upstreamWrapper),
@@ -213,72 +218,111 @@ func TestForwardSelectParallelConcurrent(t *testing.T) {
 }
 
 func TestForwardWeightedSelection(t *testing.T) {
-	t.Run("stats ewma and failure penalty", func(t *testing.T) {
+	t.Run("stats ewma", func(t *testing.T) {
+		const alpha = 0.2
 		s := new(upstreamStats)
-		if s.weight() != 0 {
-			t.Fatalf("initial weight = %v", s.weight())
+
+		s.recordSuccess(100*time.Millisecond, alpha)
+		snap := s.snapshot()
+		if snap.rtt != 100*time.Millisecond || snap.successRate != 1 || snap.outcomes != 1 {
+			t.Fatalf("after first success = %+v", snap)
 		}
-		s.recordSuccess(100 * time.Millisecond)
-		if s.latencyEWMA != 100*time.Millisecond || s.successSamples != 1 {
-			t.Fatalf("ewma = %v samples = %d", s.latencyEWMA, s.successSamples)
+
+		s.recordSuccess(50*time.Millisecond, alpha)
+		snap = s.snapshot()
+		if snap.rtt != 90*time.Millisecond || snap.successRate != 1 || snap.outcomes != 2 {
+			t.Fatalf("after second success = %+v", snap)
 		}
-		if math.Abs(s.weight()-10) > 1e-9 {
-			t.Fatalf("weight = %v, want 10", s.weight())
+
+		s.recordFailure(alpha)
+		snap = s.snapshot()
+		if snap.rtt != 90*time.Millisecond || math.Abs(snap.successRate-0.8) > 1e-9 || snap.outcomes != 3 {
+			t.Fatalf("after first failure = %+v", snap)
 		}
-		s.recordSuccess(50 * time.Millisecond)
-		if s.latencyEWMA != 90*time.Millisecond {
-			t.Fatalf("ewma = %v, want 90ms", s.latencyEWMA)
+
+		s.recordFailure(alpha)
+		snap = s.snapshot()
+		if snap.rtt != 90*time.Millisecond || math.Abs(snap.successRate-0.64) > 1e-9 || snap.outcomes != 4 {
+			t.Fatalf("after second failure = %+v", snap)
 		}
-		base := s.weight()
-		s.recordFailure()
-		if s.failStreak != 1 {
-			t.Fatalf("failStreak = %d", s.failStreak)
+
+		s.recordSuccess(90*time.Millisecond, alpha)
+		snap = s.snapshot()
+		if snap.rtt != 90*time.Millisecond || math.Abs(snap.successRate-0.712) > 1e-9 || snap.outcomes != 5 {
+			t.Fatalf("after recovery success = %+v", snap)
 		}
-		if got, want := s.weight(), base/2; math.Abs(got-want) > 1e-9 {
-			t.Fatalf("weight after 1 failure = %v, want %v", got, want)
-		}
-		s.recordFailure()
-		if got, want := s.weight(), base/3; math.Abs(got-want) > 1e-9 {
-			t.Fatalf("weight after 2 failures = %v, want %v", got, want)
-		}
-		s.recordSuccess(90 * time.Millisecond)
-		if s.failStreak != 0 {
-			t.Fatalf("failStreak = %d after success", s.failStreak)
-		}
-		if got, want := s.weight(), base; math.Abs(got-want) > 1e-9 {
-			t.Fatalf("weight after success = %v, want %v", got, want)
+
+		// First recorded outcome failure uses the initial prior 1.0.
+		f := new(upstreamStats)
+		f.recordFailure(alpha)
+		snap = f.snapshot()
+		if snap.rtt != 0 || math.Abs(snap.successRate-0.8) > 1e-9 || snap.outcomes != 1 {
+			t.Fatalf("first failure = %+v", snap)
 		}
 	})
 
-	t.Run("pick weighted boundaries and distribution", func(t *testing.T) {
+	t.Run("candidate weights", func(t *testing.T) {
 		fast := newSelectorWrapper("fast", nil, 0, 0)
 		slow := newSelectorWrapper("slow", nil, 0, 0)
-		fast.stats.recordSuccess(10 * time.Millisecond)   // weight 100
-		slow.stats.recordSuccess(1000 * time.Millisecond) // weight 1
-		cands := []*upstreamWrapper{fast, slow}
+		unknown := newSelectorWrapper("unknown", nil, 0, 0)
+		failed := newSelectorWrapper("failed", nil, 0, 0)
+		flaky := newSelectorWrapper("flaky", nil, 0, 0)
+
+		fast.stats.recordSuccess(10*time.Millisecond, defaultLearningRate)
+		slow.stats.recordSuccess(1000*time.Millisecond, defaultLearningRate)
+		failed.stats.recordFailure(1) // successRate 0 -> clamped to minSuccessWeight
+		flaky.stats.recordSuccess(10*time.Millisecond, defaultLearningRate)
+		flaky.stats.recordFailure(defaultLearningRate) // successRate 0.8
+
+		cands := []*upstreamWrapper{fast, slow, unknown, failed, flaky}
+		check := func(name string, kind weightedKind, want []float64) {
+			t.Helper()
+			got := candidateWeights(cands, kind)
+			if len(got) != len(want) {
+				t.Fatalf("%s: len = %d, want %d", name, len(got), len(want))
+			}
+			for i := range want {
+				if math.Abs(got[i]-want[i]) > 1e-9 {
+					t.Fatalf("%s: got[%d] = %v, want %v (all=%v)", name, i, got[i], want[i], got)
+				}
+			}
+		}
+		check("rtt", weightByRTT, []float64{1, 0.01, 1, 1, 1})
+		check("success rate", weightBySuccessRate, []float64{1, 1, 1, 0.01, 0.8})
+		check("smart", weightBySmart, []float64{1, 0.01, 1, 0.01, 0.8})
+	})
+
+	t.Run("pick weighted index boundaries and distribution", func(t *testing.T) {
+		weights := []float64{100, 1}
 		constRnd := func(v float64) func() float64 {
 			return func() float64 { return v }
 		}
-		if got := pickWeighted(cands, constRnd(0)); got != fast {
-			t.Fatalf("rnd=0 picked %s", got.name())
+		if got := pickWeightedIndex(weights, constRnd(0)); got != 0 {
+			t.Fatalf("rnd=0 picked %d", got)
 		}
-		if got := pickWeighted(cands, constRnd(99.0/101)); got != fast {
-			t.Fatalf("rnd=99/101 picked %s", got.name())
+		if got := pickWeightedIndex(weights, constRnd(-0.5)); got != 0 {
+			t.Fatalf("rnd=-0.5 picked %d", got)
 		}
-		if got := pickWeighted(cands, constRnd(100.0/101+1e-9)); got != slow {
-			t.Fatalf("rnd just above 100/101 picked %s", got.name())
+		if got := pickWeightedIndex(weights, constRnd(99.0/101)); got != 0 {
+			t.Fatalf("rnd=99/101 picked %d", got)
 		}
-		if got := pickWeighted(cands, constRnd(1)); got != slow {
-			t.Fatalf("rnd=1 picked %s", got.name())
+		if got := pickWeightedIndex(weights, constRnd(100.0/101+1e-9)); got != 1 {
+			t.Fatalf("rnd just above 100/101 picked %d", got)
+		}
+		if got := pickWeightedIndex(weights, constRnd(1)); got != 1 {
+			t.Fatalf("rnd=1 picked %d", got)
+		}
+		if got := pickWeightedIndex([]float64{0, 0}, constRnd(0.5)); got != 0 {
+			t.Fatalf("zero total picked %d", got)
 		}
 
 		var fastCount, slowCount int
 		for k := range 1000 {
 			r := (float64(k) + 0.5) / 1000
-			switch pickWeighted(cands, constRnd(r)) {
-			case fast:
+			switch pickWeightedIndex(weights, constRnd(r)) {
+			case 0:
 				fastCount++
-			case slow:
+			case 1:
 				slowCount++
 			}
 		}
@@ -287,38 +331,163 @@ func TestForwardWeightedSelection(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown uses average known weight", func(t *testing.T) {
-		k1 := newSelectorWrapper("k1", nil, 0, 0)
-		k2 := newSelectorWrapper("k2", nil, 0, 0)
-		unk := newSelectorWrapper("unk", nil, 0, 0)
-		k1.stats.recordSuccess(100 * time.Millisecond) // weight 10
-		k2.stats.recordSuccess(50 * time.Millisecond)  // weight 20
-		// unknown weight = average(10, 20) = 15, total = 45
-		cands := []*upstreamWrapper{k1, k2, unk}
-		constRnd := func(v float64) func() float64 {
-			return func() float64 { return v }
+	t.Run("all unknown equal weights", func(t *testing.T) {
+		u1 := newSelectorWrapper("u1", nil, 0, 0)
+		u2 := newSelectorWrapper("u2", nil, 0, 0)
+		weights := candidateWeights([]*upstreamWrapper{u1, u2}, weightBySmart)
+		if weights[0] != 1 || weights[1] != 1 {
+			t.Fatalf("weights = %v, want [1 1]", weights)
 		}
-		if got := pickWeighted(cands, constRnd(5.0/45)); got != k1 {
-			t.Fatalf("picked %s, want k1", got.name())
+		if got := pickWeightedIndex(weights, func() float64 { return 0.4 }); got != 0 {
+			t.Fatalf("picked %d, want 0", got)
 		}
-		if got := pickWeighted(cands, constRnd(29.0/45)); got != k2 {
-			t.Fatalf("picked %s, want k2", got.name())
-		}
-		if got := pickWeighted(cands, constRnd(30.1/45)); got != unk {
-			t.Fatalf("picked %s, want unknown", got.name())
+		if got := pickWeightedIndex(weights, func() float64 { return 0.6 }); got != 1 {
+			t.Fatalf("picked %d, want 1", got)
 		}
 	})
 
-	t.Run("all unknown equal probability", func(t *testing.T) {
-		u1 := newSelectorWrapper("u1", nil, 0, 0)
-		u2 := newSelectorWrapper("u2", nil, 0, 0)
-		cands := []*upstreamWrapper{u1, u2}
-		if got := pickWeighted(cands, func() float64 { return 0.4 }); got != u1 {
-			t.Fatalf("picked %s, want u1", got.name())
+	t.Run("hedge extras highest weights", func(t *testing.T) {
+		st := &exchangeState{f: &Forward{selection: selectionConfig{
+			concurrentWhenLow: 2,
+			lowWeightRatio:    0.5,
+		}}}
+		weights := []float64{0.1, 0.4, 0.9, 0.4, 0.9}
+		got := st.hedgeExtras(weights, 0)
+		if len(got) != 2 || got[0] != 2 || got[1] != 4 {
+			t.Fatalf("extras = %v, want [2 4]", got)
 		}
-		if got := pickWeighted(cands, func() float64 { return 0.6 }); got != u2 {
-			t.Fatalf("picked %s, want u2", got.name())
+		st.f.selection.concurrentWhenLow = 1
+		if got := st.hedgeExtras(weights, 0); len(got) != 1 || got[0] != 2 {
+			t.Fatalf("extras = %v, want [2]", got)
 		}
+		st.f.selection.concurrentWhenLow = 2
+		if got := st.hedgeExtras([]float64{0.6, 0.9, 0.9}, 0); got != nil {
+			t.Fatalf("extras = %v, want nil above ratio", got)
+		}
+		st.f.selection.concurrentWhenLow = 0
+		if got := st.hedgeExtras(weights, 0); got != nil {
+			t.Fatalf("extras = %v, want nil when disabled", got)
+		}
+	})
+
+	hedgeSetups := []struct {
+		name      string
+		algorithm string
+		initStats func(slow, fast *upstreamWrapper)
+	}{
+		{
+			name:      "rtt_weighted",
+			algorithm: AlgorithmRTTWeighted,
+			initStats: func(slow, fast *upstreamWrapper) {
+				slow.stats.recordSuccess(1000*time.Millisecond, defaultLearningRate)
+				fast.stats.recordSuccess(10*time.Millisecond, defaultLearningRate)
+			},
+		},
+		{
+			name:      "success_rate_weighted",
+			algorithm: AlgorithmSuccessRateWeighted,
+			initStats: func(slow, fast *upstreamWrapper) {
+				slow.stats.recordFailure(1) // weight clamped to 0.01; fast unknown weight 1
+			},
+		},
+		{
+			name:      "smart_weighted",
+			algorithm: AlgorithmSmartWeighted,
+			initStats: func(slow, fast *upstreamWrapper) {
+				slow.stats.recordSuccess(1000*time.Millisecond, defaultLearningRate)
+				fast.stats.recordSuccess(10*time.Millisecond, defaultLearningRate)
+			},
+		},
+	}
+	for _, tt := range hedgeSetups {
+		t.Run("hedge low weight "+tt.name, func(t *testing.T) {
+			started := make(chan string, 2)
+			canceled := make(chan string, 2)
+			releaseFast := make(chan struct{})
+			slowU := &testUpstream{exchange: func(ctx context.Context, payload []byte) (*[]byte, error) {
+				started <- "slow"
+				<-ctx.Done()
+				canceled <- "slow"
+				return nil, context.Cause(ctx)
+			}}
+			fastU := &testUpstream{exchange: func(ctx context.Context, payload []byte) (*[]byte, error) {
+				started <- "fast"
+				select {
+				case <-releaseFast:
+				case <-ctx.Done():
+					canceled <- "fast"
+					return nil, context.Cause(ctx)
+				}
+				return echoReply(nil)(ctx, payload)
+			}}
+			slow := newSelectorWrapper("slow", slowU, 0, 0)
+			fast := newSelectorWrapper("fast", fastU, 0, 0)
+			tt.initStats(slow, fast)
+			f := newSelectorForward(tt.algorithm, 0, slow, fast)
+			f.rnd = func() float64 { return 0 }
+			qCtx := newTestQuery()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			type res struct {
+				r   *dns.Msg
+				err error
+			}
+			resCh := make(chan res, 1)
+			go func() {
+				r, err := f.exchange(ctx, qCtx, f.us)
+				resCh <- res{r: r, err: err}
+			}()
+
+			seen := make(map[string]bool, 2)
+			for range 2 {
+				select {
+				case s := <-started:
+					seen[s] = true
+				case <-time.After(time.Second):
+					t.Fatalf("expected both upstreams to start, got %v", seen)
+				}
+			}
+			if !seen["slow"] || !seen["fast"] {
+				t.Fatalf("started = %v, want slow and fast", seen)
+			}
+			close(releaseFast)
+			select {
+			case got := <-resCh:
+				if got.err != nil {
+					t.Fatal(got.err)
+				}
+				if got.r == nil || got.r.Rcode != dns.RcodeSuccess {
+					t.Fatalf("r = %v", got.r)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("exchange did not return")
+			}
+			select {
+			case s := <-canceled:
+				if s != "slow" {
+					t.Fatalf("canceled = %s, want slow", s)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("slow attempt was not canceled")
+			}
+		})
+	}
+
+	t.Run("no hedge when concurrent_when_low is 0", func(t *testing.T) {
+		testWeightedNoHedge(t, AlgorithmRTTWeighted, func(f *Forward) {
+			f.selection.concurrentWhenLow = 0
+		}, func(primary, other *upstreamWrapper) {
+			primary.stats.recordSuccess(1000*time.Millisecond, defaultLearningRate)
+			other.stats.recordSuccess(10*time.Millisecond, defaultLearningRate)
+		})
+	})
+
+	t.Run("no hedge when primary weight above ratio", func(t *testing.T) {
+		testWeightedNoHedge(t, AlgorithmSmartWeighted, nil, func(primary, other *upstreamWrapper) {
+			primary.stats.recordSuccess(100*time.Millisecond, defaultLearningRate)
+			other.stats.recordSuccess(100*time.Millisecond, defaultLearningRate)
+		})
 	})
 
 	t.Run("failed source not retried", func(t *testing.T) {
@@ -338,7 +507,7 @@ func TestForwardWeightedSelection(t *testing.T) {
 			}}
 			wrappers[i] = newSelectorWrapper("u", u, 0, 0)
 		}
-		f := newSelectorForward(AlgorithmWeighted, 0, wrappers...)
+		f := newSelectorForward(AlgorithmRTTWeighted, 0, wrappers...)
 		qCtx := newTestQuery()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -351,6 +520,72 @@ func TestForwardWeightedSelection(t *testing.T) {
 			}
 		}
 	})
+}
+
+func testWeightedNoHedge(t *testing.T, algorithm string, configure func(*Forward), initStats func(primary, other *upstreamWrapper)) {
+	t.Helper()
+	started := make(chan string, 2)
+	releasePrimary := make(chan struct{})
+	primaryU := &testUpstream{exchange: func(ctx context.Context, payload []byte) (*[]byte, error) {
+		started <- "primary"
+		select {
+		case <-releasePrimary:
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+		return echoReply(nil)(ctx, payload)
+	}}
+	otherU := &testUpstream{exchange: func(ctx context.Context, payload []byte) (*[]byte, error) {
+		started <- "other"
+		return echoReply(nil)(ctx, payload)
+	}}
+	primary := newSelectorWrapper("primary", primaryU, 0, 0)
+	other := newSelectorWrapper("other", otherU, 0, 0)
+	initStats(primary, other)
+	f := newSelectorForward(algorithm, 0, primary, other)
+	f.rnd = func() float64 { return 0 }
+	if configure != nil {
+		configure(f)
+	}
+	qCtx := newTestQuery()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	type res struct {
+		r   *dns.Msg
+		err error
+	}
+	resCh := make(chan res, 1)
+	go func() {
+		r, err := f.exchange(ctx, qCtx, f.us)
+		resCh <- res{r: r, err: err}
+	}()
+
+	select {
+	case s := <-started:
+		if s != "primary" {
+			t.Fatalf("started = %s, want primary", s)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("primary did not start")
+	}
+	select {
+	case s := <-started:
+		t.Fatalf("unexpected extra launch: %s", s)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releasePrimary)
+	select {
+	case got := <-resCh:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if got.r == nil || got.r.Rcode != dns.RcodeSuccess {
+			t.Fatalf("r = %v", got.r)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("exchange did not return")
+	}
 }
 
 func TestForwardUpstreamQPS(t *testing.T) {
