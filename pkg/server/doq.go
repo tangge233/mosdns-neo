@@ -176,7 +176,7 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 						ServerName: normalizeServerName(c.ConnectionState().TLS.ServerName),
 					}
 
-					resp := h.Handle(connCtx, req, queryMeta, pool.PackTCPBuffer)
+					resp := h.Handle(connCtx, req, queryMeta, tcpPayloadPacker)
 					if resp == nil {
 						return
 					}

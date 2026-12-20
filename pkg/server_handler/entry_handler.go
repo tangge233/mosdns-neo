@@ -25,6 +25,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/tangge233/mosdns-neo/mlog"
+	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/pkg/server"
 	"github.com/tangge233/mosdns-neo/pkg/utils"
@@ -73,7 +74,7 @@ func NewEntryHandler(opts EntryHandlerOpts) *EntryHandler {
 // ServeDNS implements server.Handler.
 // If entry returns an error, a SERVFAIL response will be returned.
 // If entry returns without a response, a REFUSED response will be returned.
-func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server.QueryMeta, packMsgPayload func(m *dns.Msg) (*[]byte, error)) *[]byte {
+func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server.QueryMeta, packer server.PayloadPacker) *[]byte {
 	// basic query check.
 	if q.Response || len(q.Question) != 1 || len(q.Answer)+len(q.Ns) > 0 || len(q.Extra) > 1 {
 		return nil
@@ -94,6 +95,10 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 		resp = new(dns.Msg)
 		resp.SetReply(q)
 		resp.Rcode = dns.RcodeServerFailure
+	} else if payload := h.packPackedResponse(qCtx, serverMeta, packer); payload != nil {
+		// Fast path: the response stayed packed (e.g. cache hit followed by
+		// has_resp/accept), so it can be written without unpacking dns.Msg.
+		return payload
 	} else {
 		resp = qCtx.R()
 	}
@@ -116,9 +121,51 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 		resp.Truncate(udpSize)
 	}
 
-	payload, err := packMsgPayload(resp)
+	payload, err := packer.Msg(resp)
 	if err != nil {
 		h.opts.Logger.Error("internal err: failed to pack resp msg", qCtx.InfoField(), zap.Error(err))
+		return nil
+	}
+	return payload
+}
+
+// packPackedResponse writes a pending packed response directly into the
+// transport payload. It returns nil when the response must be materialized by
+// the regular path (no packed response, UDP truncation needed, or packing
+// cannot preserve the response semantics).
+func (h *EntryHandler) packPackedResponse(qCtx *query_context.Context, serverMeta server.QueryMeta, packer server.PayloadPacker) *[]byte {
+	wireLen := qCtx.WireResponseLen()
+	if wireLen == 0 {
+		return nil
+	}
+	respOpt := qCtx.RespOpt()
+	optLen := 0
+	if respOpt != nil {
+		optLen = dns.Len(respOpt)
+	}
+	need := wireLen + optLen
+	if need > dns.MaxMsgSize {
+		return nil
+	}
+	scratch := pool.GetBuf(need)
+	defer pool.ReleaseBuf(scratch)
+
+	out, ok := qCtx.AppendWireResponse((*scratch)[:0], respOpt)
+	if !ok || len(out) < 12 {
+		return nil
+	}
+	// Forwarder responses always set RA. AppendWireResponse packs the stored
+	// response verbatim, so patch the header flags byte here.
+	out[3] |= 0x80
+	if serverMeta.FromUDP {
+		udpSize := getValidUDPSize(qCtx.ClientOpt())
+		if len(out) > udpSize {
+			return nil // Let the regular path truncate the unpacked message.
+		}
+	}
+	payload, err := packer.Wire(out)
+	if err != nil {
+		h.opts.Logger.Error("internal err: failed to pack wire resp msg", qCtx.InfoField(), zap.Error(err))
 		return nil
 	}
 	return payload

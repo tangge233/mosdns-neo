@@ -105,7 +105,7 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 		}
 		go func() {
 			defer func() { <-querySem }()
-			payload := h.Handle(listenerCtx, q, QueryMeta{ClientAddr: remoteAddr.Addr(), FromUDP: true}, pool.PackBuffer)
+			payload := h.Handle(listenerCtx, q, QueryMeta{ClientAddr: remoteAddr.Addr(), FromUDP: true}, rawPayloadPacker)
 			if payload == nil {
 				return
 			}

@@ -108,6 +108,8 @@ func (e *ECSHandler) Exec(ctx context.Context, qCtx *query_context.Context, next
 		if respOpt != nil && upstreamOpt != nil {
 			for _, o := range upstreamOpt.Option {
 				if o.Option() == dns.EDNS0SUBNET {
+					// o may be shared with a cached upstream OPT and other
+					// concurrent queries; treat it as read-only after appending.
 					respOpt.Option = append(respOpt.Option, o)
 					break
 				}

@@ -92,7 +92,7 @@ func (c *Collector) Exec(ctx context.Context, qCtx *query_context.Context, next 
 	if err != nil {
 		c.errTotal.Inc()
 	}
-	if qCtx.R() != nil {
+	if qCtx.HasResponse() {
 		c.responseLatency.Observe(float64(time.Since(start).Milliseconds()))
 	}
 	return err

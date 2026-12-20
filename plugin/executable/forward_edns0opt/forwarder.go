@@ -73,6 +73,8 @@ func (f *forwarder) Exec(ctx context.Context, qCtx *query_context.Context, next 
 	if upstreamOpt != nil && respOpt != nil {
 		for _, o := range upstreamOpt.Option {
 			if _, ok := f.forwardTypCodes[uint32(o.Option())]; ok && !hasCode(respOpt, o.Option()) {
+				// o may be shared with a cached upstream OPT and other
+				// concurrent queries; treat it as read-only after appending.
 				respOpt.Option = append(respOpt.Option, o)
 			}
 		}

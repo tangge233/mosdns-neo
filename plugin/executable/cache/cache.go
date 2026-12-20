@@ -202,22 +202,39 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		return next.ExecNext(ctx, qCtx)
 	}
 
-	cachedResp, lazyHit := getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
+	lazyTtl := 0
+	if c.args.LazyCacheTTL > 0 {
+		lazyTtl = expiredMsgTtl
+	}
+	it, fixedTTL, lazyHit := lookupCachedItem(msgKey, c.backend, lazyTtl)
 	if lazyHit {
 		c.lazyHitTotal.Inc()
 		c.doLazyUpdate(msgKey, qCtx, next)
 	}
-	if cachedResp != nil { // cache hit
+	hit := it != nil
+	var respVer uint64
+	if hit {
 		c.hitTotal.Inc()
-		cachedResp.Id = qCtx.Q().Id // change msg id
-		qCtx.SetResponse(cachedResp)
+		// Keep the response packed so server handlers can write it directly
+		// when no later plugin needs a dns.Msg.
+		qCtx.SetPackedResponse(it, fixedTTL, it.upstreamOpt)
+		respVer = qCtx.ResponseVersion()
 	}
 
 	err := next.ExecNext(ctx, qCtx)
 
-	if r := qCtx.R(); r != nil && cachedResp != r { // pointer compare. r is not cachedResp
-		saveRespToCache(msgKey, r, qCtx.UpstreamOpt(), c.backend, c.args.LazyCacheTTL)
-		c.updatedKey.Add(1)
+	// On a miss, any response set by the rest of the chain is cached. On a
+	// hit, only cache a replacement response; reading or mutating the cached
+	// response in place does not change its version and must not rewrite the
+	// cache entry (matching the previous pointer-identity behavior).
+	// Note: calling SetResponse with the same materialized pointer still bumps
+	// ResponseVersion and causes one extra cache store. This is conservative
+	// and harmless; plugins should not re-set a response they did not replace.
+	if qCtx.HasResponse() && (!hit || qCtx.ResponseVersion() != respVer) {
+		if r := qCtx.R(); r != nil {
+			saveRespToCache(msgKey, r, qCtx.UpstreamOpt(), c.backend, c.args.LazyCacheTTL)
+			c.updatedKey.Add(1)
+		}
 	}
 	return err
 }
@@ -363,7 +380,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 	// the locks so a slow client or disk cannot stall cache operations.
 	type snapshotEntry struct {
 		k         string
-		resp      *dns.Msg
+		it        *item
 		cacheExp  time.Time
 		msgExp    time.Time
 		msgStored time.Time
@@ -374,7 +391,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 		if !cacheExpirationTime.Before(now) {
 			entries = append(entries, snapshotEntry{
 				k:         string(k),
-				resp:      v.resp,
+				it:        v,
 				cacheExp:  cacheExpirationTime,
 				msgExp:    v.expirationTime,
 				msgStored: v.storedTime,
@@ -413,9 +430,23 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 	}
 
 	for _, snap := range entries {
-		msg, err := snap.resp.Pack()
-		if err != nil {
-			return en, fmt.Errorf("failed to pack msg, %w", err)
+		// Dump format v3 stores one complete DNS message per entry. Pack the
+		// cached wire body plus the upstream OPT to keep that format stable.
+		msg := snap.it.wire
+		if snap.it.upstreamOpt != nil || snap.it.upperRcode != 0 {
+			m := new(dns.Msg)
+			if err := m.Unpack(snap.it.wire); err != nil {
+				return en, fmt.Errorf("failed to unpack cached msg, %w", err)
+			}
+			m.Rcode |= int(snap.it.upperRcode) << 4
+			if snap.it.upstreamOpt != nil {
+				m.Extra = append(m.Extra, dns.Copy(snap.it.upstreamOpt))
+			}
+			packed, err := m.Pack()
+			if err != nil {
+				return en, fmt.Errorf("failed to pack msg, %w", err)
+			}
+			msg = packed
 		}
 		block.Entries = append(block.Entries, &CachedEntry{
 			Key:                 []byte(snap.k),
@@ -514,11 +545,10 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 			if !resp.Response {
 				return fmt.Errorf("invalid cached dns msg: QR bit is not set")
 			}
-
-			i := &item{
-				resp:           resp,
-				storedTime:     storedTime,
-				expirationTime: msgExpTime,
+			upstreamOpt := popLastOPT(resp)
+			i, err := newItemFromMsg(resp, upstreamOpt, storedTime, msgExpTime)
+			if err != nil {
+				return fmt.Errorf("failed to encode cached dns msg, %w", err)
 			}
 			c.backend.Store(key(entry.GetKey()), i, cacheExpTime)
 		}

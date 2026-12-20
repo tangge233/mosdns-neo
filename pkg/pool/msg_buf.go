@@ -78,3 +78,27 @@ func PackTCPBuffer(m *dns.Msg) (*[]byte, error) {
 	copy((*msgBuf)[2:], wire)
 	return msgBuf, nil
 }
+
+// CopyBuffer copies an already packed DNS message into a pooled buffer.
+// Callers should release the returned buffer with ReleaseBuf.
+func CopyBuffer(wire []byte) (*[]byte, error) {
+	if len(wire) > dns.MaxMsgSize {
+		return nil, fmt.Errorf("dns payload size %d is too large", len(wire))
+	}
+	b := GetBuf(len(wire))
+	copy(*b, wire)
+	return b, nil
+}
+
+// PackTCPRawBuffer adds the two-byte TCP/DoQ length prefix to an already
+// packed DNS message and copies it into a pooled buffer.
+// Callers should release the returned buffer with ReleaseBuf.
+func PackTCPRawBuffer(wire []byte) (*[]byte, error) {
+	if len(wire) > dns.MaxMsgSize {
+		return nil, fmt.Errorf("dns payload size %d is too large", len(wire))
+	}
+	b := GetBuf(2 + len(wire))
+	binary.BigEndian.PutUint16(*b, uint16(len(wire)))
+	copy((*b)[2:], wire)
+	return b, nil
+}

@@ -33,6 +33,27 @@ const (
 	edns0Size = 1200
 )
 
+// PackedResponse is an immutable DNS response stored in wire format. A plugin
+// can attach it to a Context without unpacking it into a dns.Msg. The context
+// unpacks it on the first R() call, or the server handler can write it
+// directly with AppendWire when no plugin needs the message form.
+//
+// Implementations must be safe for concurrent use and must not mutate the
+// buffers passed to AppendWire or the stored response.
+type PackedResponse interface {
+	// Unpack returns a fresh dns.Msg with the transaction ID and TTL
+	// adjustment applied. fixedTTL, when non-zero, replaces all record TTLs;
+	// otherwise TTLs are decremented according to elapsed stored time.
+	Unpack(id uint16, fixedTTL uint32) *dns.Msg
+	// WireLen returns the length of the packed response without the response
+	// OPT record.
+	WireLen() int
+	// AppendWire appends the packed response followed by respOpt (if non-nil)
+	// to dst, applying ID, TTL adjustment and ARCOUNT. It returns ok=false
+	// when dst has insufficient capacity or respOpt cannot be encoded.
+	AppendWire(dst []byte, id uint16, fixedTTL uint32, respOpt *dns.OPT) (out []byte, ok bool)
+}
+
 // Context is a query context that pass through plugins.
 // All Context funcs are not safe for concurrent use.
 type Context struct {
@@ -45,9 +66,12 @@ type Context struct {
 	query      *dns.Msg // always has one question.
 	clientOpt  *dns.OPT // may be nil
 
-	resp        *dns.Msg
-	respOpt     *dns.OPT // nil if clientOpt == nil
-	upstreamOpt *dns.OPT // may be nil
+	resp         *dns.Msg
+	respOpt      *dns.OPT // nil if clientOpt == nil
+	upstreamOpt  *dns.OPT // may be nil
+	wireResp     PackedResponse
+	wireFixedTTL uint32
+	respVersion  uint64
 
 	// lazy init.
 	kv    map[uint32]any
@@ -130,6 +154,9 @@ func (ctx *Context) ClientOpt() *dns.OPT {
 // If m is nil. It removes existing response.
 func (ctx *Context) SetResponse(m *dns.Msg) {
 	ctx.resp = m
+	ctx.wireResp = nil
+	ctx.wireFixedTTL = 0
+	ctx.respVersion++
 	if m == nil {
 		ctx.upstreamOpt = nil
 	} else {
@@ -137,17 +164,88 @@ func (ctx *Context) SetResponse(m *dns.Msg) {
 	}
 }
 
+// SetPackedResponse sets a response available in packed wire form without
+// unpacking it into a dns.Msg. upstreamOpt, when non-nil, is exposed read-only
+// by UpstreamOpt and may be shared by concurrent contexts/hits, so neither
+// the OPT nor its EDNS0 option objects may be mutated. fixedTTL, when non-zero,
+// overrides all record TTLs on output instead of decrementing them from the
+// packed response's stored TTLs.
+func (ctx *Context) SetPackedResponse(pr PackedResponse, fixedTTL uint32, upstreamOpt *dns.OPT) {
+	ctx.resp = nil
+	ctx.wireResp = pr
+	ctx.wireFixedTTL = fixedTTL
+	ctx.upstreamOpt = upstreamOpt
+	ctx.respVersion++
+}
+
 // R returns the response that will be sent to client. It might be nil.
 // Note: R does not have EDNS0. Caller MUST NOT add a dns.OPT into R.
 // Use RespOpt() instead.
+//
+// If a packed response is pending, R unpacks it once and drops the packed
+// form so later mutations of the returned message are preserved. This is the
+// slow path; plugins that only need to know whether a response exists should
+// call HasResponse instead of R.
 func (ctx *Context) R() *dns.Msg {
+	if ctx.resp == nil && ctx.wireResp != nil {
+		ctx.resp = ctx.wireResp.Unpack(ctx.query.Id, ctx.wireFixedTTL)
+		ctx.wireResp = nil
+		ctx.wireFixedTTL = 0
+	}
 	return ctx.resp
+}
+
+// HasResponse reports whether a response is available, either materialized or
+// packed. It does not unpack a packed response.
+func (ctx *Context) HasResponse() bool {
+	return ctx.resp != nil || ctx.wireResp != nil
+}
+
+// ResponseVersion returns a counter that increases whenever the response is
+// replaced by SetResponse or SetPackedResponse. Materializing a packed
+// response with R() does not change it. Cache plugins use this to distinguish
+// their own cached response from a replacement produced later in the chain.
+func (ctx *Context) ResponseVersion() uint64 {
+	return ctx.respVersion
+}
+
+// WireResponse returns the pending packed response, or nil if the response
+// has been materialized or replaced.
+func (ctx *Context) WireResponse() PackedResponse {
+	if ctx.resp != nil {
+		return nil
+	}
+	return ctx.wireResp
+}
+
+// WireResponseLen returns the length of the pending packed response without
+// the response OPT record, or 0 if no packed response is pending.
+func (ctx *Context) WireResponseLen() int {
+	if ctx.resp != nil || ctx.wireResp == nil {
+		return 0
+	}
+	return ctx.wireResp.WireLen()
+}
+
+// AppendWireResponse appends the pending packed response and respOpt to dst.
+// It returns ok=false if no packed response is pending or the packed response
+// cannot be written to dst.
+func (ctx *Context) AppendWireResponse(dst []byte, respOpt *dns.OPT) ([]byte, bool) {
+	if ctx.resp != nil || ctx.wireResp == nil {
+		return nil, false
+	}
+	return ctx.wireResp.AppendWire(dst, ctx.query.Id, ctx.wireFixedTTL, respOpt)
 }
 
 // RespOpt returns the OPT that will be sent to client.
 // If client support EDNS0, then RespOpt always returns a non-nil OPT.
 // No matter what R() returns.
 // Otherwise, RespOpt returns nil.
+//
+// Option elements appended to RespOpt may share their backing objects with
+// ClientOpt or a cached upstream OPT. Treat those option objects as read-only;
+// when changing an option's value, replace it with a new option instead of
+// mutating the shared object in place.
 func (ctx *Context) RespOpt() *dns.OPT {
 	return ctx.respOpt
 }
@@ -155,7 +253,9 @@ func (ctx *Context) RespOpt() *dns.OPT {
 // UpstreamOpt returns the OPT from upstream. May be nil.
 // Plugins that responsible for handling EDNS0 option should
 // check UpstreamOpt and pick/add options into RespOpt on demand.
-// The OPT is read-only.
+// The OPT is read-only. For cache hits it may be shared between concurrent
+// queries, so its EDNS0 option objects are read-only too: do not mutate them,
+// including after appending them to RespOpt.
 func (ctx *Context) UpstreamOpt() *dns.OPT {
 	return ctx.upstreamOpt
 }
@@ -184,6 +284,9 @@ func (ctx *Context) CopyTo(d *Context) *Context {
 	d.query = ctx.query.Copy()
 	d.clientOpt = ctx.clientOpt
 
+	d.wireResp = ctx.wireResp
+	d.wireFixedTTL = ctx.wireFixedTTL
+	d.respVersion = ctx.respVersion
 	if ctx.resp != nil {
 		d.resp = ctx.resp.Copy()
 	}
