@@ -21,6 +21,7 @@ package cache
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -32,7 +33,6 @@ import (
 	"github.com/tangge233/mosdns-neo/pkg/dnsutils"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
-	"golang.org/x/exp/constraints"
 )
 
 const cacheKeyVersion = 1
@@ -509,7 +509,7 @@ func newItemFromMsg(msgKey []byte, m *dns.Msg, upstreamOpt *dns.OPT, storedTime,
 	return it, nil
 }
 
-func min[T constraints.Ordered](a, b T) T {
+func min[T cmp.Ordered](a, b T) T {
 	if a < b {
 		return a
 	}

@@ -20,18 +20,27 @@
 package utils
 
 import (
-	"github.com/mitchellh/mapstructure"
-	"golang.org/x/exp/constraints"
 	"strconv"
+
+	"github.com/go-viper/mapstructure/v2"
 )
 
-func SetDefaultNum[K constraints.Integer | constraints.Float](p *K, d K) {
+type integerConstraint interface {
+	~int | ~int8 | ~int16 | ~int32 | ~int64 |
+		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr
+}
+
+type numberConstraint interface {
+	integerConstraint | ~float32 | ~float64
+}
+
+func SetDefaultNum[K numberConstraint](p *K, d K) {
 	if *p == 0 {
 		*p = d
 	}
 }
 
-func SetDefaultUnsignNum[K constraints.Integer | constraints.Float](p *K, d K) {
+func SetDefaultUnsignNum[K numberConstraint](p *K, d K) {
 	if *p <= 0 {
 		*p = d
 	}
@@ -43,7 +52,7 @@ func SetDefaultString(p *string, d string) {
 	}
 }
 
-func CheckNumRange[K constraints.Integer | constraints.Float](v, min, max K) bool {
+func CheckNumRange[K numberConstraint](v, min, max K) bool {
 	if v < min || v > max {
 		return false
 	}
@@ -67,7 +76,7 @@ func WeakDecode(in any, output any) error {
 	return decoder.Decode(in)
 }
 
-func ParseNameOrNum[T constraints.Integer](s string, m map[string]T) (T, bool) {
+func ParseNameOrNum[T integerConstraint](s string, m map[string]T) (T, bool) {
 	i, err := strconv.Atoi(s)
 	if err != nil {
 		v, ok := m[s]

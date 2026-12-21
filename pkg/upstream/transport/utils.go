@@ -26,7 +26,6 @@ import (
 	"github.com/miekg/dns"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"go.uber.org/zap"
-	"golang.org/x/exp/constraints"
 )
 
 const (
@@ -72,7 +71,13 @@ readAgain:
 	return payload, err
 }
 
-func setDefaultGZ[T constraints.Float | constraints.Integer](i *T, s, d T) {
+type gzNumberConstraint interface {
+	~int | ~int8 | ~int16 | ~int32 | ~int64 |
+		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr |
+		~float32 | ~float64
+}
+
+func setDefaultGZ[T gzNumberConstraint](i *T, s, d T) {
 	if s > 0 {
 		*i = s
 	} else {

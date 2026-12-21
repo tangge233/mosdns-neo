@@ -121,3 +121,20 @@ func Test_WeakDecode2(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestWeakDecodeRejectsUnknownAndCoerces(t *testing.T) {
+	var out struct {
+		Num int `yaml:"num"`
+	}
+	if err := WeakDecode(map[string]any{"num": "42"}, &out); err != nil {
+		t.Fatalf("weak decode failed: %v", err)
+	}
+	if out.Num != 42 {
+		t.Fatalf("Num = %d, want 42", out.Num)
+	}
+	var rejected struct {
+		Num int `yaml:"num"`
+	}
+	if err := WeakDecode(map[string]any{"num": 1, "unknown": 2}, &rejected); err == nil {
+		t.Fatal("unknown field was not rejected")
+	}
+}
