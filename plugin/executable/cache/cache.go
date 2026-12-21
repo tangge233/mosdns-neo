@@ -14,7 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
 package cache
@@ -27,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -37,13 +38,11 @@ import (
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/tangge233/mosdns-neo/coremain"
-	"github.com/tangge233/mosdns-neo/pkg/cache"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/pkg/utils"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
 	"go.uber.org/zap"
-	"golang.org/x/sync/singleflight"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -59,6 +58,7 @@ func init() {
 const (
 	defaultLazyUpdateTimeout = time.Second * 5
 	expiredMsgTtl            = 5
+	maxConcurrentLazyUpdates = 64
 
 	minimumChangesToDump   = 1024
 	dumpHeader             = "mosdns_neo_cache_v3"
@@ -90,14 +90,16 @@ func (a *Args) init() {
 type Cache struct {
 	args *Args
 
-	logger       *zap.Logger
-	backend      *cache.Cache[key, *item]
-	lazyUpdateSF singleflight.Group
-	closeOnce    sync.Once
-	closeNotify  chan struct{}
-	dumpMu       sync.Mutex
-	dumpWG       sync.WaitGroup
-	updatedKey   atomic.Uint64
+	logger      *zap.Logger
+	backend     *store
+	closeOnce   sync.Once
+	closeNotify chan struct{}
+	dumpMu      sync.Mutex
+	dumpWG      sync.WaitGroup
+	updatedKey  atomic.Uint64
+
+	lazyMu       sync.Mutex
+	lazyInflight map[string]struct{}
 
 	queryTotal   prometheus.Counter
 	hitTotal     prometheus.Counter
@@ -112,6 +114,7 @@ func Init(bp *coremain.BP, args any) (any, error) {
 	})
 
 	if err := c.RegMetricsTo(prometheus.WrapRegistererWithPrefix(PluginType+"_", bp.M().GetMetricsReg())); err != nil {
+		c.abort()
 		return nil, fmt.Errorf("failed to register metrics, %w", err)
 	}
 	bp.RegAPI(c.Api())
@@ -146,7 +149,7 @@ func NewCache(args *Args, opts Opts) *Cache {
 		logger = zap.NewNop()
 	}
 
-	backend := cache.New[key, *item](cache.Opts{Size: args.Size})
+	backend := newStore(args.Size, 0)
 	lb := map[string]string{"tag": opts.MetricsTag}
 	p := &Cache{
 		args:        args,
@@ -197,16 +200,17 @@ func (c *Cache) RegMetricsTo(r prometheus.Registerer) error {
 
 func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequence.ChainWalker) error {
 	c.queryTotal.Inc()
-	msgKey := getMsgKey(qCtx)
-	if len(msgKey) == 0 { // skip cache
+	msgKey, keyBuf, ok := getMsgKey(qCtx)
+	if !ok { // skip cache
 		return next.ExecNext(ctx, qCtx)
 	}
+	defer pool.ReleaseBuf(keyBuf)
 
 	lazyTtl := 0
 	if c.args.LazyCacheTTL > 0 {
 		lazyTtl = expiredMsgTtl
 	}
-	it, fixedTTL, lazyHit := lookupCachedItem(msgKey, c.backend, lazyTtl)
+	it, fixedTTL, lazyHit := lookupCachedItem(msgKey, c.backend, lazyTtl, time.Now().UnixNano())
 	if lazyHit {
 		c.lazyHitTotal.Inc()
 		c.doLazyUpdate(msgKey, qCtx, next)
@@ -216,8 +220,9 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	if hit {
 		c.hitTotal.Inc()
 		// Keep the response packed so server handlers can write it directly
-		// when no later plugin needs a dns.Msg.
-		qCtx.SetPackedResponse(it, fixedTTL, it.upstreamOpt)
+		// when no later plugin needs a dns.Msg. Passing a nil upstream OPT lets
+		// the context resolve it lazily from the item only if a plugin asks.
+		qCtx.SetPackedResponse(it, fixedTTL, nil)
 		respVer = qCtx.ResponseVersion()
 	}
 
@@ -232,39 +237,64 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	// and harmless; plugins should not re-set a response they did not replace.
 	if qCtx.HasResponse() && (!hit || qCtx.ResponseVersion() != respVer) {
 		if r := qCtx.R(); r != nil {
-			saveRespToCache(msgKey, r, qCtx.UpstreamOpt(), c.backend, c.args.LazyCacheTTL)
-			c.updatedKey.Add(1)
+			if saveRespToCache(msgKey, r, qCtx.UpstreamOpt(), c.backend, c.args.LazyCacheTTL) {
+				c.updatedKey.Add(1)
+			}
 		}
 	}
 	return err
 }
 
-// doLazyUpdate starts a new goroutine to execute next node and update the cache in the background.
-// It has an inner singleflight.Group to de-duplicate same msgKey.
-func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next sequence.ChainWalker) {
-	qCtxCopy := qCtx.Copy()
-	lazyUpdateFunc := func() (any, error) {
-		defer c.lazyUpdateSF.Forget(msgKey)
-		qCtx := qCtxCopy
+// doLazyUpdate refreshes an expired entry in the background. Concurrent
+// refreshes are deduplicated per key and capped to avoid an upstream storm when
+// many entries expire at once.
+func (c *Cache) beginLazyUpdate(inflightKey string) bool {
+	c.lazyMu.Lock()
+	defer c.lazyMu.Unlock()
+	if c.lazyInflight == nil {
+		c.lazyInflight = make(map[string]struct{})
+	}
+	if _, exists := c.lazyInflight[inflightKey]; exists || len(c.lazyInflight) >= maxConcurrentLazyUpdates {
+		return false
+	}
+	c.lazyInflight[inflightKey] = struct{}{}
+	return true
+}
 
-		c.logger.Debug("start lazy cache update", qCtx.InfoField())
+func (c *Cache) endLazyUpdate(inflightKey string) {
+	c.lazyMu.Lock()
+	delete(c.lazyInflight, inflightKey)
+	c.lazyMu.Unlock()
+}
+
+func (c *Cache) doLazyUpdate(msgKey []byte, qCtx *query_context.Context, next sequence.ChainWalker) {
+	inflightKey := string(msgKey)
+	if !c.beginLazyUpdate(inflightKey) {
+		return
+	}
+
+	keyCopy := append([]byte(nil), msgKey...)
+	qCtxCopy := qCtx.Copy()
+	go func() {
+		defer c.endLazyUpdate(inflightKey)
+
+		c.logger.Debug("start lazy cache update", qCtxCopy.InfoField())
 		ctx, cancel := context.WithTimeout(context.Background(), defaultLazyUpdateTimeout)
 		defer cancel()
 
-		err := next.ExecNext(ctx, qCtx)
+		err := next.ExecNext(ctx, qCtxCopy)
 		if err != nil {
-			c.logger.Warn("failed to update lazy cache", qCtx.InfoField(), zap.Error(err))
+			c.logger.Warn("failed to update lazy cache", qCtxCopy.InfoField(), zap.Error(err))
 		}
 
-		r := qCtx.R()
+		r := qCtxCopy.R()
 		if r != nil {
-			saveRespToCache(msgKey, r, qCtx.UpstreamOpt(), c.backend, c.args.LazyCacheTTL)
-			c.updatedKey.Add(1)
+			if saveRespToCache(keyCopy, r, qCtxCopy.UpstreamOpt(), c.backend, c.args.LazyCacheTTL) {
+				c.updatedKey.Add(1)
+			}
 		}
-		c.logger.Debug("lazy cache updated", qCtx.InfoField())
-		return nil, nil
-	}
-	c.lazyUpdateSF.DoChan(msgKey, lazyUpdateFunc) // DoChan won't block this goroutine
+		c.logger.Debug("lazy cache updated", qCtxCopy.InfoField())
+	}()
 }
 
 func (c *Cache) Close() error {
@@ -276,6 +306,16 @@ func (c *Cache) Close() error {
 		}
 	})
 	return c.backend.Close()
+}
+
+// abort stops background workers without writing a dump. It is used when
+// initialization fails after NewCache has already started them.
+func (c *Cache) abort() {
+	c.closeOnce.Do(func() {
+		close(c.closeNotify)
+		c.dumpWG.Wait()
+	})
+	_ = c.backend.Close()
 }
 
 func (c *Cache) loadDump() error {
@@ -326,21 +366,39 @@ func (c *Cache) startDumpLoop() {
 }
 
 func (c *Cache) dumpCache() error {
-	if len(c.args.DumpFile) == 0 {
+	path := c.args.DumpFile
+	if len(path) == 0 {
 		return nil
 	}
 	c.dumpMu.Lock()
 	defer c.dumpMu.Unlock()
 
-	f, err := os.Create(c.args.DumpFile)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	tmpName := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpName)
+	}
 
 	en, err := c.writeDump(f)
 	if err != nil {
+		cleanup()
 		return fmt.Errorf("failed to write dump, %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
 	}
 	c.logger.Info("cache dumped", zap.Int("entries", en))
 	return nil
@@ -375,103 +433,110 @@ func (c *Cache) Api() *chi.Mux {
 	return r
 }
 
-func (c *Cache) writeDump(w io.Writer) (int, error) {
-	// Snapshot entries while holding the shard locks, then serialize outside
-	// the locks so a slow client or disk cannot stall cache operations.
-	type snapshotEntry struct {
-		k         string
-		it        *item
-		cacheExp  time.Time
-		msgExp    time.Time
-		msgStored time.Time
+func unixSeconds(ns int64) int64 {
+	return ns / int64(time.Second)
+}
+
+// appendDumpMsg appends the v3 dump representation of it (body wire plus the
+// upstream OPT with the extended RCODE applied) to dst.
+func appendDumpMsg(dst []byte, it *item) ([]byte, error) {
+	wire := it.wire()
+	if len(wire) < 12 {
+		return nil, errors.New("invalid cached response")
 	}
-	var entries []snapshotEntry
-	now := time.Now()
-	if err := c.backend.Range(func(k key, v *item, cacheExpirationTime time.Time) error {
-		if !cacheExpirationTime.Before(now) {
-			entries = append(entries, snapshotEntry{
-				k:         string(k),
-				it:        v,
-				cacheExp:  cacheExpirationTime,
-				msgExp:    v.expirationTime,
-				msgStored: v.storedTime,
-			})
+	msgStart := len(dst)
+	dst = append(dst, wire...)
+	if it.optLen == 0 {
+		if it.upperRcode != 0 {
+			return nil, errors.New("cached response has extended rcode without OPT")
 		}
-		return nil
-	}); err != nil {
-		return 0, err
+		return dst, nil
 	}
 
-	en := 0
-	gw, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	optStart := len(dst)
+	dst = append(dst, it.optBytes()...)
+	if optStart+6 > len(dst) {
+		return nil, errors.New("invalid cached upstream OPT")
+	}
+	arcount := binary.BigEndian.Uint16(dst[msgStart+10 : msgStart+12])
+	if arcount == ^uint16(0) {
+		return nil, errors.New("too many additional records in cached response")
+	}
+	binary.BigEndian.PutUint16(dst[msgStart+10:msgStart+12], arcount+1)
+	// OPT layout: root name (1) + type (2) + class (2) + TTL (4).
+	// The upper TTL byte carries the extended RCODE.
+	dst[optStart+5] = it.upperRcode
+	return dst, nil
+}
+
+func (c *Cache) writeDump(w io.Writer) (int, error) {
+	gw, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	if err != nil {
+		return 0, err
+	}
 	gw.Name = dumpHeader
 
 	block := new(CacheDumpBlock)
+	blockMsgs := make([]byte, 0, dumpBlockSize*512)
+	en := 0
 	writeBlock := func() error {
 		b, err := proto.Marshal(block)
 		if err != nil {
 			return fmt.Errorf("failed to marshal protobuf, %w", err)
 		}
-
-		l := make([]byte, 8)
-		binary.BigEndian.PutUint64(l, uint64(len(b)))
-		_, err = gw.Write(l)
-		if err != nil {
+		var header [8]byte
+		binary.BigEndian.PutUint64(header[:], uint64(len(b)))
+		if _, err := gw.Write(header[:]); err != nil {
 			return fmt.Errorf("failed to write header, %w", err)
 		}
-		_, err = gw.Write(b)
-		if err != nil {
+		if _, err := gw.Write(b); err != nil {
 			return fmt.Errorf("failed to write data, %w", err)
 		}
-
 		en += len(block.GetEntries())
 		block.Reset()
+		blockMsgs = blockMsgs[:0]
 		return nil
 	}
 
-	for _, snap := range entries {
-		// Dump format v3 stores one complete DNS message per entry. Pack the
-		// cached wire body plus the upstream OPT to keep that format stable.
-		msg := snap.it.wire
-		if snap.it.upstreamOpt != nil || snap.it.upperRcode != 0 {
-			m := new(dns.Msg)
-			if err := m.Unpack(snap.it.wire); err != nil {
-				return en, fmt.Errorf("failed to unpack cached msg, %w", err)
+	err = c.backend.snapshot(time.Now().UnixNano(), func(entries []storeEntry) error {
+		for _, e := range entries {
+			it := e.it
+			var appendErr error
+			blockMsgs, appendErr = appendDumpMsg(blockMsgs, it)
+			if appendErr != nil {
+				return appendErr
 			}
-			m.Rcode |= int(snap.it.upperRcode) << 4
-			if snap.it.upstreamOpt != nil {
-				m.Extra = append(m.Extra, dns.Copy(snap.it.upstreamOpt))
-			}
-			packed, err := m.Pack()
-			if err != nil {
-				return en, fmt.Errorf("failed to pack msg, %w", err)
-			}
-			msg = packed
-		}
-		block.Entries = append(block.Entries, &CachedEntry{
-			Key:                 []byte(snap.k),
-			CacheExpirationTime: snap.cacheExp.Unix(),
-			MsgExpirationTime:   snap.msgExp.Unix(),
-			MsgStoredTime:       snap.msgStored.Unix(),
-			Msg:                 msg,
-		})
-		if len(block.Entries) >= dumpBlockSize {
-			if err := writeBlock(); err != nil {
-				return en, err
+			msg := blockMsgs[len(blockMsgs)-int(it.wireLen)-int(it.optLen):]
+			block.Entries = append(block.Entries, &CachedEntry{
+				Key:                 it.key(),
+				CacheExpirationTime: unixSeconds(e.exp),
+				MsgExpirationTime:   unixSeconds(it.msgExp),
+				MsgStoredTime:       unixSeconds(it.storedAt),
+				Msg:                 msg,
+			})
+			if len(block.Entries) >= dumpBlockSize {
+				if err := writeBlock(); err != nil {
+					return err
+				}
 			}
 		}
+		return nil
+	})
+	if err == nil && len(block.GetEntries()) > 0 {
+		err = writeBlock()
 	}
-
-	if len(block.GetEntries()) > 0 {
-		if err := writeBlock(); err != nil {
-			return en, err
-		}
+	if err != nil {
+		_ = gw.Close()
+		return en, err
 	}
-	return en, gw.Close()
+	if err := gw.Close(); err != nil {
+		return en, err
+	}
+	return en, nil
 }
 
-// readDump reads dumped data from r. It returns the number of bytes read,
-// number of entries read and any error encountered.
+// readDump reads dumped data from r. It returns the number of entries read
+// and any error encountered.
 func (c *Cache) readDump(r io.Reader) (int, error) {
 	en := 0
 	gr, err := gzip.NewReader(r)
@@ -523,6 +588,7 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 		}
 		en += len(block.GetEntries())
 		now := time.Now()
+		nowNano := now.UnixNano()
 		for _, entry := range block.GetEntries() {
 			cacheExpTime := time.Unix(entry.GetCacheExpirationTime(), 0)
 			msgExpTime := time.Unix(entry.GetMsgExpirationTime(), 0)
@@ -546,11 +612,13 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 				return fmt.Errorf("invalid cached dns msg: QR bit is not set")
 			}
 			upstreamOpt := popLastOPT(resp)
-			i, err := newItemFromMsg(resp, upstreamOpt, storedTime, msgExpTime)
+			i, err := newItemFromMsg(entry.GetKey(), resp, upstreamOpt, storedTime, msgExpTime)
 			if err != nil {
 				return fmt.Errorf("failed to encode cached dns msg, %w", err)
 			}
-			c.backend.Store(key(entry.GetKey()), i, cacheExpTime)
+			if !now.After(cacheExpTime) {
+				c.backend.put(i, cacheExpTime.UnixNano(), nowNano)
+			}
 		}
 		return nil
 	}

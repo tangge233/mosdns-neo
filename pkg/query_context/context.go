@@ -40,6 +40,14 @@ const (
 //
 // Implementations must be safe for concurrent use and must not mutate the
 // buffers passed to AppendWire or the stored response.
+//
+// A PackedResponse may optionally implement:
+//
+//	UpstreamOpt() *dns.OPT
+//
+// When SetPackedResponse is called with a nil upstreamOpt, Context.UpstreamOpt
+// resolves the OPT lazily from that method on first use. This lets caches store
+// packed OPT bytes without materializing a dns.OPT on every hit.
 type PackedResponse interface {
 	// Unpack returns a fresh dns.Msg with the transaction ID and TTL
 	// adjustment applied. fixedTTL, when non-zero, replaces all record TTLs;
@@ -52,6 +60,10 @@ type PackedResponse interface {
 	// to dst, applying ID, TTL adjustment and ARCOUNT. It returns ok=false
 	// when dst has insufficient capacity or respOpt cannot be encoded.
 	AppendWire(dst []byte, id uint16, fixedTTL uint32, respOpt *dns.OPT) (out []byte, ok bool)
+}
+
+type upstreamOptProvider interface {
+	UpstreamOpt() *dns.OPT
 }
 
 // Context is a query context that pass through plugins.
@@ -167,9 +179,11 @@ func (ctx *Context) SetResponse(m *dns.Msg) {
 // SetPackedResponse sets a response available in packed wire form without
 // unpacking it into a dns.Msg. upstreamOpt, when non-nil, is exposed read-only
 // by UpstreamOpt and may be shared by concurrent contexts/hits, so neither
-// the OPT nor its EDNS0 option objects may be mutated. fixedTTL, when non-zero,
-// overrides all record TTLs on output instead of decrementing them from the
-// packed response's stored TTLs.
+// the OPT nor its EDNS0 option objects may be mutated. If upstreamOpt is nil
+// and pr provides UpstreamOpt() *dns.OPT, that method is consulted lazily when
+// UpstreamOpt is requested. fixedTTL, when non-zero, overrides all record TTLs
+// on output instead of decrementing them from the packed response's stored
+// TTLs.
 func (ctx *Context) SetPackedResponse(pr PackedResponse, fixedTTL uint32, upstreamOpt *dns.OPT) {
 	ctx.resp = nil
 	ctx.wireResp = pr
@@ -188,6 +202,11 @@ func (ctx *Context) SetPackedResponse(pr PackedResponse, fixedTTL uint32, upstre
 // call HasResponse instead of R.
 func (ctx *Context) R() *dns.Msg {
 	if ctx.resp == nil && ctx.wireResp != nil {
+		if ctx.upstreamOpt == nil {
+			if p, ok := ctx.wireResp.(upstreamOptProvider); ok {
+				ctx.upstreamOpt = p.UpstreamOpt()
+			}
+		}
 		ctx.resp = ctx.wireResp.Unpack(ctx.query.Id, ctx.wireFixedTTL)
 		ctx.wireResp = nil
 		ctx.wireFixedTTL = 0
@@ -257,7 +276,15 @@ func (ctx *Context) RespOpt() *dns.OPT {
 // queries, so its EDNS0 option objects are read-only too: do not mutate them,
 // including after appending them to RespOpt.
 func (ctx *Context) UpstreamOpt() *dns.OPT {
-	return ctx.upstreamOpt
+	if ctx.upstreamOpt != nil {
+		return ctx.upstreamOpt
+	}
+	if ctx.resp == nil {
+		if p, ok := ctx.wireResp.(upstreamOptProvider); ok {
+			return p.UpstreamOpt()
+		}
+	}
+	return nil
 }
 
 // InfoField returns a zap.Field contains a brief summary of this Context.

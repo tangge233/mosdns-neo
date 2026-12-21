@@ -31,9 +31,28 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
 )
+
+func mustMsgKey(t *testing.T, qCtx *query_context.Context) string {
+	t.Helper()
+	keyBytes, buf, ok := getMsgKey(qCtx)
+	if !ok {
+		t.Fatal("getMsgKey failed")
+	}
+	defer pool.ReleaseBuf(buf)
+	return string(keyBytes)
+}
+
+func lookupRaw(keyBytes []byte, backend *store) (*item, bool) {
+	return backend.get(keyBytes, time.Now().UnixNano())
+}
+
+func storeItem(key string, it *item, exp time.Time, backend *store) {
+	backend.put(it, exp.UnixNano(), time.Now().UnixNano())
+}
 
 func Test_cachePlugin_Dump(t *testing.T) {
 	c := NewCache(&Args{Size: 16 * dumpBlockSize}, Opts{}) // Big enough to create dump fragments.
@@ -44,14 +63,15 @@ func Test_cachePlugin_Dump(t *testing.T) {
 
 	now := time.Now()
 	hourLater := now.Add(time.Hour)
-	v, err := newItemFromMsg(resp, nil, now, hourLater)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// Fill the cache
 	for i := 0; i < 32*dumpBlockSize; i++ {
-		c.backend.Store(key(strconv.Itoa(i)), v, hourLater)
+		k := strconv.Itoa(i)
+		v, err := newItemFromMsg([]byte(k), resp, nil, now, hourLater)
+		if err != nil {
+			t.Fatal(err)
+		}
+		storeItem(k, v, hourLater, c.backend)
 	}
 
 	buf := new(bytes.Buffer)
@@ -99,11 +119,11 @@ func Test_cachePlugin_DumpPreservesStoredTime(t *testing.T) {
 		A:   net.ParseIP("192.0.2.1").To4(),
 	}}
 	now := time.Now()
-	it, err := newItemFromMsg(resp, nil, now, now.Add(time.Hour))
+	it, err := newItemFromMsg([]byte("k"), resp, nil, now, now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.backend.Store("k", it, now.Add(time.Hour))
+	storeItem("k", it, now.Add(time.Hour), c.backend)
 
 	buf := new(bytes.Buffer)
 	if _, err := c.writeDump(buf); err != nil {
@@ -124,11 +144,11 @@ func Test_cachePlugin_DumpPreservesStoredTime(t *testing.T) {
 
 func TestGetMsgKey_EDNSIsolation(t *testing.T) {
 	keys := map[string]string{
-		"plain":           getMsgKey(newCacheTestContext(false, "", "")),
-		"do":              getMsgKey(newCacheTestContext(true, "", "")),
-		"client ECS":      getMsgKey(newCacheTestContext(false, "192.0.2.1", "")),
-		"effective ECS 1": getMsgKey(newCacheTestContext(false, "", "198.51.100.1")),
-		"effective ECS 2": getMsgKey(newCacheTestContext(false, "", "198.51.101.1")),
+		"plain":           mustMsgKey(t, newCacheTestContext(false, "", "")),
+		"do":              mustMsgKey(t, newCacheTestContext(true, "", "")),
+		"client ECS":      mustMsgKey(t, newCacheTestContext(false, "192.0.2.1", "")),
+		"effective ECS 1": mustMsgKey(t, newCacheTestContext(false, "", "198.51.100.1")),
+		"effective ECS 2": mustMsgKey(t, newCacheTestContext(false, "", "198.51.101.1")),
 	}
 	seen := make(map[string]string)
 	for name, k := range keys {
@@ -159,7 +179,7 @@ func TestCachedResponseRestoresUpstreamOPT(t *testing.T) {
 	}
 	upstreamOpt.Option = []dns.EDNS0{ack}
 
-	if !saveRespToCache("test-key", resp, upstreamOpt, c.backend, 0) {
+	if !saveRespToCache([]byte("test-key"), resp, upstreamOpt, c.backend, 0) {
 		t.Fatal("response was not cached")
 	}
 	got, lazy := getRespFromCache("test-key", c.backend, false, 0)
@@ -254,7 +274,12 @@ func TestGetMsgKeyMatchesLegacyEncoding(t *testing.T) {
 		}
 
 		want := legacyGetMsgKey(ctx)
-		got := getMsgKey(ctx)
+		keyBytes, buf, ok := getMsgKey(ctx)
+		if !ok {
+			t.Fatalf("%s: getMsgKey failed", name)
+		}
+		got := string(keyBytes)
+		pool.ReleaseBuf(buf)
 		if got != want {
 			t.Fatalf("%s: key differs from legacy encoding", name)
 		}
@@ -317,7 +342,7 @@ func newWireTestResponse(t *testing.T) (*dns.Msg, *dns.OPT) {
 func TestItemWireFastPath(t *testing.T) {
 	resp, upstreamOpt := newWireTestResponse(t)
 	stored := time.Now().Add(-5*time.Second - 100*time.Millisecond)
-	it, err := newItemFromMsg(resp, upstreamOpt, stored, time.Now().Add(time.Hour))
+	it, err := newItemFromMsg([]byte("wire-key"), resp, upstreamOpt, stored, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +428,7 @@ func TestItemExtendedRcode(t *testing.T) {
 	resp, upstreamOpt := newWireTestResponse(t)
 	resp.Rcode = dns.RcodeBadVers
 	stored := time.Now()
-	it, err := newItemFromMsg(resp, upstreamOpt, stored, stored.Add(time.Hour))
+	it, err := newItemFromMsg([]byte("rcode-key"), resp, upstreamOpt, stored, stored.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,11 +468,11 @@ func TestCacheExecHitKeepsPackedResponse(t *testing.T) {
 		Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
 		A:   net.ParseIP("192.0.2.1").To4(),
 	}}
-	msgKey := getMsgKey(seedCtx)
-	if !saveRespToCache(msgKey, resp, nil, c.backend, 0) {
+	msgKey := mustMsgKey(t, seedCtx)
+	if !saveRespToCache([]byte(msgKey), resp, nil, c.backend, 0) {
 		t.Fatal("response was not cached")
 	}
-	before, _, ok := c.backend.Get(key(msgKey))
+	before, ok := lookupRaw([]byte(msgKey), c.backend)
 	if !ok {
 		t.Fatal("seeded item missing")
 	}
@@ -476,7 +501,7 @@ func TestCacheExecHitKeepsPackedResponse(t *testing.T) {
 	if qCtx.WireResponse() == nil {
 		t.Fatal("cache hit response was materialized unexpectedly")
 	}
-	after, _, ok := c.backend.Get(key(msgKey))
+	after, ok := lookupRaw([]byte(msgKey), c.backend)
 	if !ok || after != before {
 		t.Fatal("unchanged cache hit rewrote the cache entry")
 	}
@@ -497,11 +522,11 @@ func TestCacheExecReplacementIsSaved(t *testing.T) {
 		Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
 		A:   net.ParseIP("192.0.2.1").To4(),
 	}}
-	msgKey := getMsgKey(seedCtx)
-	if !saveRespToCache(msgKey, first, nil, c.backend, 0) {
+	msgKey := mustMsgKey(t, seedCtx)
+	if !saveRespToCache([]byte(msgKey), first, nil, c.backend, 0) {
 		t.Fatal("response was not cached")
 	}
-	before, _, _ := c.backend.Get(key(msgKey))
+	before, _ := lookupRaw([]byte(msgKey), c.backend)
 
 	qCtx := newCacheTestContext(false, "", "")
 	replacement := new(dns.Msg)
@@ -520,7 +545,7 @@ func TestCacheExecReplacementIsSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	after, _, ok := c.backend.Get(key(msgKey))
+	after, ok := lookupRaw([]byte(msgKey), c.backend)
 	if !ok || after == before {
 		t.Fatal("replacement response was not stored")
 	}
@@ -540,11 +565,11 @@ func TestDumpPreservesExtendedRcodeAndOPT(t *testing.T) {
 	resp, upstreamOpt := newWireTestResponse(t)
 	resp.Rcode = dns.RcodeBadVers
 	now := time.Now()
-	it, err := newItemFromMsg(resp, upstreamOpt, now, now.Add(time.Hour))
+	it, err := newItemFromMsg([]byte("k"), resp, upstreamOpt, now, now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.backend.Store("k", it, now.Add(time.Hour))
+	storeItem("k", it, now.Add(time.Hour), c.backend)
 
 	buf := new(bytes.Buffer)
 	if _, err := c.writeDump(buf); err != nil {
@@ -555,15 +580,15 @@ func TestDumpPreservesExtendedRcodeAndOPT(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	loaded, _, ok := c.backend.Get("k")
+	loaded, ok := lookupRaw([]byte("k"), c.backend)
 	if !ok || loaded == nil {
 		t.Fatal("dump entry missing after load")
 	}
 	if got := loaded.Unpack(1, 0); got == nil || got.Rcode != dns.RcodeBadVers {
 		t.Fatalf("materialized rcode = %v, want %d", got, dns.RcodeBadVers)
 	}
-	if loaded.upstreamOpt == nil || len(loaded.upstreamOpt.Option) != 1 {
-		t.Fatalf("upstream OPT = %v, want restored ECS option", loaded.upstreamOpt)
+	if opt := loaded.UpstreamOpt(); opt == nil || len(opt.Option) != 1 {
+		t.Fatalf("upstream OPT = %v, want restored ECS option", opt)
 	}
 	respOpt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1200}}
 	out, ok := loaded.AppendWire(make([]byte, 0, 1024), 1, 0, respOpt)
@@ -582,7 +607,7 @@ func TestDumpPreservesExtendedRcodeAndOPT(t *testing.T) {
 func TestItemConcurrentWireAndUnpack(t *testing.T) {
 	resp, upstreamOpt := newWireTestResponse(t)
 	stored := time.Now().Add(-2 * time.Second)
-	it, err := newItemFromMsg(resp, upstreamOpt, stored, time.Now().Add(time.Hour))
+	it, err := newItemFromMsg([]byte("concurrent-key"), resp, upstreamOpt, stored, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,4 +652,71 @@ func TestItemConcurrentWireAndUnpack(t *testing.T) {
 	if len(upstreamOpt.Option) != 1 {
 		t.Fatalf("upstream OPT modified during concurrent hits: %v", upstreamOpt)
 	}
+}
+func TestCacheExecHitLazyUpstreamOPT(t *testing.T) {
+	c := NewCache(&Args{Size: 1024}, Opts{})
+	defer c.Close()
+
+	seedCtx := newCacheTestContext(false, "", "")
+	resp, upstreamOpt := newWireTestResponse(t)
+	msgKey := mustMsgKey(t, seedCtx)
+	if !saveRespToCache([]byte(msgKey), resp, upstreamOpt, c.backend, 0) {
+		t.Fatal("response was not cached")
+	}
+	it, ok := lookupRaw([]byte(msgKey), c.backend)
+	if !ok {
+		t.Fatal("seeded item missing")
+	}
+	if it.optPtr.Load() != nil {
+		t.Fatal("upstream OPT was decoded before any plugin requested it")
+	}
+
+	qCtx := newCacheTestContext(false, "", "")
+	var first, after *dns.OPT
+	walker := sequence.NewChainWalker([]*sequence.ChainNode{{
+		E: sequence.ExecutableFunc(func(_ context.Context, qCtx *query_context.Context) error {
+			first = qCtx.UpstreamOpt()
+			if !qCtx.HasResponse() {
+				t.Error("cached response not attached")
+			}
+			if qCtx.R() == nil {
+				t.Error("materializing cached response failed")
+			}
+			after = qCtx.UpstreamOpt()
+			return nil
+		}),
+	}}, nil)
+	if err := c.Exec(context.Background(), qCtx, walker); err != nil {
+		t.Fatal(err)
+	}
+	if first == nil || len(first.Option) != 1 {
+		t.Fatalf("UpstreamOpt = %v, want cached OPT with one option", first)
+	}
+	if after == nil || len(after.Option) != 1 {
+		t.Fatalf("UpstreamOpt after R() = %v, want cached OPT", after)
+	}
+	if it.optPtr.Load() == nil {
+		t.Fatal("upstream OPT was not decoded on demand")
+	}
+}
+
+func TestLazyUpdateInflightLimit(t *testing.T) {
+	c := &Cache{}
+	for i := 0; i < maxConcurrentLazyUpdates; i++ {
+		k := strconv.Itoa(i)
+		if !c.beginLazyUpdate(k) {
+			t.Fatalf("beginLazyUpdate(%q) unexpectedly rejected", k)
+		}
+	}
+	if c.beginLazyUpdate("0") {
+		t.Fatal("duplicate lazy update was accepted")
+	}
+	if c.beginLazyUpdate("overflow") {
+		t.Fatal("lazy update beyond concurrency limit was accepted")
+	}
+	c.endLazyUpdate("17")
+	if !c.beginLazyUpdate("overflow") {
+		t.Fatal("lazy update slot was not released")
+	}
+	c.endLazyUpdate("overflow")
 }

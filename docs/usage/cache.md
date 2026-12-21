@@ -4,7 +4,7 @@
 - tag: cache
   type: cache
   args:
-    size: 40960             # 最大条目数，默认 1024（内部按 64 分片，实际容量为 64 的倍数）
+    size: 40960             # 最大条目数，默认 1024（内部按分片精确分配总容量）
     lazy_cache_ttl: 86400   # 过期后的惰性缓存时长（秒），0/不设置表示关闭
     dump_file: cache.dump   # 可选，持久化文件
     dump_interval: 600      # 自动 dump 间隔（秒），默认 600
@@ -19,7 +19,7 @@
   - `NXDOMAIN`：固定 30 秒。
   - `SERVFAIL`：固定 5 秒。
   - 其他 rcode：不缓存。
-- `lazy_cache_ttl > 0` 时，缓存条目在记录 TTL 过期后仍保留；命中过期条目时返回旧响应（TTL 改为 `lazy_cache_ttl`），并在后台用 singleflight 去重刷新（刷新超时 5 秒）。
+- `lazy_cache_ttl > 0` 时，缓存条目在记录 TTL 过期后仍保留；命中过期条目时返回旧响应（TTL 改为 5 秒），并在后台按 key 去重刷新（刷新超时 5 秒）。同一 key 同时只刷新一次，全局最多 64 个刷新任务并发执行；达到上限时该次命中仍返回旧响应，但不启动新的刷新，等待下次查询再触发。
 - 常规命中会按存储时间递减记录 TTL。
 - 命中后仍会执行后续规则链；**因此常见写法是在 cache 后检查 `has_resp` 并 `accept`**，否则后续 forward 会再次查询：
 
@@ -30,7 +30,8 @@
 - exec: "$forward"
 ```
 
-- 配置 `dump_file` 时：启动加载 dump；每 `dump_interval` 秒（有至少 1024 个变更键时）自动 dump；退出时总是 dump。dump 为 gzip 压缩 protobuf，文件头标记 `mosdns_neo_cache_v3`。
+- 容量达到 `size` 时，优先淘汰已过期条目，否则按近似 CLOCK 采样淘汰。
+- 配置 `dump_file` 时：启动加载 dump；每 `dump_interval` 秒（有至少 1024 个变更键时）自动 dump；退出时总是 dump。dump 为 gzip 压缩 protobuf，文件头标记 `mosdns_neo_cache_v3`；写文件先写同目录临时文件再原子重命名。
 - 快速配置：`cache [size]`（不注册指标和 API，不支持 lazy/dump）。
 
 **API**（配置为具名插件时）：

@@ -20,31 +20,30 @@
 package cache
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
-	"hash/maphash"
+	"fmt"
+	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/tangge233/mosdns-neo/pkg/cache"
 	"github.com/tangge233/mosdns-neo/pkg/dnsutils"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"golang.org/x/exp/constraints"
 )
 
-type key string
-
-var seed = maphash.MakeSeed()
-
 const cacheKeyVersion = 1
 
-func (k key) Sum() uint64 {
-	return maphash.String(seed, string(k))
-}
-
-// getMsgKey returns a key for the effective upstream query at this cache
-// position. It returns an empty string if the query should not be cached.
+// getMsgKey builds the cache key for the effective upstream query at this
+// cache position. It returns ok=false if the query should not be cached.
+//
+// The key bytes are written into a pooled buffer that the caller must release
+// with pool.ReleaseBuf when done. The returned key aliases that buffer, so it
+// must not be retained after release. Returning []byte instead of a string
+// avoids a heap allocation on every lookup.
 //
 // The packed wire query contains the question, flags, and EDNS options added
 // by plugins before the cache (including ECS). ClientOpt is included separately
@@ -61,10 +60,10 @@ func (k key) Sum() uint64 {
 // option encoders may allocate internally (for example EDNS0_SUBNET.pack). We
 // keep that cost to preserve exact key compatibility instead of duplicating
 // every EDNS option's wire layout here.
-func getMsgKey(qCtx *query_context.Context) string {
+func getMsgKey(qCtx *query_context.Context) (key []byte, bufp *[]byte, ok bool) {
 	q := qCtx.Q()
 	if q == nil || q.Response || q.Opcode != dns.OpcodeQuery || len(q.Question) != 1 {
-		return ""
+		return nil, nil, false
 	}
 
 	// Shallow copy: PackBuffer only reads the message except for
@@ -88,13 +87,12 @@ func getMsgKey(qCtx *query_context.Context) string {
 	}
 	queryLen := keyQuery.Len()
 	if queryLen <= 0 || queryLen > dns.MaxMsgSize || optMsgLen > dns.MaxMsgSize {
-		return ""
+		return nil, nil, false
 	}
 
 	// +1 for PackBuffer's conservative length check (it requires len > msgLen).
 	need := 1 + 4 + queryLen + 4 + optMsgLen + 1
-	bufp := pool.GetBuf(need)
-	defer pool.ReleaseBuf(bufp)
+	bufp = pool.GetBuf(need)
 	buf := *bufp
 
 	queryWire, err := keyQuery.PackBuffer(buf[5:])
@@ -102,7 +100,8 @@ func getMsgKey(qCtx *query_context.Context) string {
 		qOpt.Hdr.Ttl = qOptTTL
 	}
 	if err != nil || len(queryWire) == 0 {
-		return ""
+		pool.ReleaseBuf(bufp)
+		return nil, nil, false
 	}
 	buf[0] = cacheKeyVersion
 	binary.BigEndian.PutUint32(buf[1:], uint32(len(queryWire)))
@@ -110,7 +109,7 @@ func getMsgKey(qCtx *query_context.Context) string {
 
 	if clientOpt == nil {
 		binary.BigEndian.PutUint32(buf[offset:], 0)
-		return string(buf[:offset+4])
+		return buf[:offset+4], bufp, true
 	}
 
 	// The legacy encoding packs a standalone dns.Msg containing only the
@@ -130,46 +129,101 @@ func getMsgKey(qCtx *query_context.Context) string {
 	clientOpt.Hdr.Ttl = optTTL
 	clientOpt.Hdr.Rdlength = optRdlength
 	if err != nil {
-		return ""
+		pool.ReleaseBuf(bufp)
+		return nil, nil, false
 	}
 	binary.BigEndian.PutUint32(buf[offset:], uint32(end-optMsgStart))
-	return string(buf[:end])
+	return buf[:end], bufp, true
 }
 
-// item is an immutable cached response. The DNS message is kept in wire
-// format without the OPT record; the upstream OPT is stored separately so a
-// hit can preserve EDNS state without unpacking or copying a dns.Msg.
+// item is an immutable cached response. Key bytes, the response wire body
+// (without the OPT record), TTL offsets and the upstream OPT RR are stored in
+// one data block. The upstream OPT is decoded lazily so common cache hits
+// never allocate a dns.OPT.
 type item struct {
-	wire       []byte
-	ttlOffsets []uint32 // byte offsets of non-OPT TTL fields in wire
-	upperRcode byte     // EDNS extended RCODE bits >> 4, stored outside the OPT
+	// data layout:
+	//   key | wire body | ttl offsets (2 bytes each) | upstream OPT RR
+	data     []byte
+	storedAt int64 // unix nano, 0 means unknown
+	msgExp   int64 // unix nano
+	optPtr   atomic.Pointer[dns.OPT]
 
-	// upstreamOpt is immutable after construction and shared read-only by all
-	// cache hits. Neither this OPT nor its EDNS0 options may be mutated; see
-	// query_context.Context.UpstreamOpt.
-	upstreamOpt    *dns.OPT
-	storedTime     time.Time
-	expirationTime time.Time
+	keyLen     uint32
+	wireLen    uint32
+	optLen     uint32
+	ttlCount   uint16
+	upperRcode byte // EDNS extended RCODE bits >> 4, stored outside the OPT
+
+	referenced atomic.Bool
 }
 
 var _ query_context.PackedResponse = (*item)(nil)
 
+func (it *item) key() []byte {
+	return it.data[:it.keyLen]
+}
+
+func (it *item) equalKey(key []byte) bool {
+	return bytes.Equal(it.key(), key)
+}
+
+func (it *item) wire() []byte {
+	start := int(it.keyLen)
+	return it.data[start : start+int(it.wireLen)]
+}
+
+func (it *item) optBytes() []byte {
+	if it.optLen == 0 {
+		return nil
+	}
+	start := int(it.keyLen) + int(it.wireLen) + 2*int(it.ttlCount)
+	return it.data[start:]
+}
+
+func (it *item) ttlOffset(i int) uint16 {
+	base := int(it.keyLen) + int(it.wireLen)
+	off := base + 2*i
+	return binary.BigEndian.Uint16(it.data[off : off+2])
+}
+
 func (it *item) WireLen() int {
-	return len(it.wire)
+	return int(it.wireLen)
+}
+
+// UpstreamOpt returns the upstream OPT stored with this item, decoding it on
+// first use. The returned OPT and its options are read-only and may be shared.
+func (it *item) UpstreamOpt() *dns.OPT {
+	if it.optLen == 0 {
+		return nil
+	}
+	if opt := it.optPtr.Load(); opt != nil {
+		return opt
+	}
+	raw := it.optBytes()
+	rr, end, err := dns.UnpackRR(raw, 0)
+	if err != nil || end != len(raw) {
+		return nil
+	}
+	opt, ok := rr.(*dns.OPT)
+	if !ok {
+		return nil
+	}
+	it.optPtr.CompareAndSwap(nil, opt)
+	return opt
 }
 
 // elapsedTTL returns the number of whole seconds since the response was
-// stored, clamped to uint32. Non-positive deltas (clock skew or a zero stored
-// time) leave TTLs unchanged.
-func (it *item) elapsedTTL(now time.Time) uint32 {
-	if it.storedTime.IsZero() || !now.After(it.storedTime) {
+// stored, clamped to uint32. Non-positive deltas (clock skew or an unknown
+// stored time) leave TTLs unchanged.
+func (it *item) elapsedTTL(now int64) uint32 {
+	if it.storedAt == 0 || now <= it.storedAt {
 		return 0
 	}
-	secs := now.Sub(it.storedTime).Seconds()
+	secs := (now - it.storedAt) / int64(time.Second)
 	if secs <= 0 {
 		return 0
 	}
-	if secs >= float64(^uint32(0)) {
+	if secs >= int64(^uint32(0)) {
 		return ^uint32(0)
 	}
 	return uint32(secs)
@@ -179,18 +233,17 @@ func (it *item) elapsedTTL(now time.Time) uint32 {
 // contain the OPT record; callers that need EDNS state must use UpstreamOpt
 // (cache hits restore it on the query context).
 //
-// Unpacking is the slow path: it reparses the wire message and therefore costs
-// more than copying a prebuilt dns.Msg. Plugins that only test response
-// presence must use Context.HasResponse instead of Context.R.
+// Unpacking is the slow path: it reparses the wire message. Plugins that only
+// test response presence must use Context.HasResponse instead of Context.R.
 func (it *item) Unpack(id uint16, fixedTTL uint32) *dns.Msg {
 	m := new(dns.Msg)
-	if err := m.Unpack(it.wire); err != nil {
+	if err := m.Unpack(it.wire()); err != nil {
 		return nil
 	}
 	if fixedTTL > 0 {
 		dnsutils.SetTTL(m, fixedTTL)
 	} else {
-		dnsutils.SubtractTTL(m, it.elapsedTTL(time.Now()))
+		dnsutils.SubtractTTL(m, it.elapsedTTL(time.Now().UnixNano()))
 	}
 	m.Id = id
 	m.Rcode |= int(it.upperRcode) << 4
@@ -201,7 +254,8 @@ func (it *item) Unpack(id uint16, fixedTTL uint32) *dns.Msg {
 // TTLs, and ARCOUNT. It is the zero-allocation path used by the server handler
 // when no plugin needs the dns.Msg representation.
 func (it *item) AppendWire(dst []byte, id uint16, fixedTTL uint32, respOpt *dns.OPT) ([]byte, bool) {
-	bodyLen := len(it.wire)
+	wire := it.wire()
+	bodyLen := len(wire)
 	optLen := 0
 	if respOpt != nil {
 		optLen = dns.Len(respOpt)
@@ -216,16 +270,18 @@ func (it *item) AppendWire(dst []byte, id uint16, fixedTTL uint32, respOpt *dns.
 	}
 	dst = dst[:start+total]
 	out := dst[start:]
-	copy(out, it.wire)
+	copy(out, wire)
 	binary.BigEndian.PutUint16(out[0:2], id)
 
 	if fixedTTL > 0 {
-		for _, off := range it.ttlOffsets {
+		for i := 0; i < int(it.ttlCount); i++ {
+			off := int(it.ttlOffset(i))
 			binary.BigEndian.PutUint32(out[off:off+4], fixedTTL)
 		}
 	} else {
-		elapsed := it.elapsedTTL(time.Now())
-		for _, off := range it.ttlOffsets {
+		elapsed := it.elapsedTTL(time.Now().UnixNano())
+		for i := 0; i < int(it.ttlCount); i++ {
+			off := int(it.ttlOffset(i))
 			ttl := binary.BigEndian.Uint32(out[off : off+4])
 			if ttl > elapsed {
 				ttl -= elapsed
@@ -289,12 +345,12 @@ func skipWireName(wire []byte, off int) (int, error) {
 	}
 }
 
-// parseTTLOffsets returns the offsets of the TTL field of every non-OPT RR in
-// a packed DNS message. Keeping these offsets lets cache hits decrement TTLs
-// in place without unpacking the response.
-func parseTTLOffsets(wire []byte) ([]uint32, error) {
+// writeTTLOffsets writes the offsets of the TTL field of every non-OPT RR in a
+// packed DNS message into dst as big-endian uint16 values. Keeping these
+// offsets lets cache hits decrement TTLs in place without unpacking.
+func writeTTLOffsets(wire, dst []byte) (int, error) {
 	if len(wire) < 12 {
-		return nil, dns.ErrShortRead
+		return 0, dns.ErrShortRead
 	}
 	qd := int(binary.BigEndian.Uint16(wire[4:6]))
 	an := int(binary.BigEndian.Uint16(wire[6:8]))
@@ -305,64 +361,46 @@ func parseTTLOffsets(wire []byte) ([]uint32, error) {
 	for range qd {
 		next, err := skipWireName(wire, off)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 		if next+4 > len(wire) {
-			return nil, dns.ErrShortRead
+			return 0, dns.ErrShortRead
 		}
 		off = next + 4
 	}
 
-	total := an + ns + ar
-	var offsets []uint32
-	for range total {
+	written := 0
+	for range an + ns + ar {
 		next, err := skipWireName(wire, off)
 		if err != nil {
-			return nil, err
+			return written, err
 		}
 		if next+10 > len(wire) {
-			return nil, dns.ErrShortRead
+			return written, dns.ErrShortRead
 		}
 		rrtype := binary.BigEndian.Uint16(wire[next : next+2])
 		rdlen := int(binary.BigEndian.Uint16(wire[next+8 : next+10]))
 		end := next + 10 + rdlen
 		if end > len(wire) {
-			return nil, dns.ErrShortRead
+			return written, dns.ErrShortRead
 		}
 		if rrtype != dns.TypeOPT {
-			if offsets == nil {
-				offsets = make([]uint32, 0, total)
+			if written*2+2 > len(dst) {
+				return written, errors.New("too many non-OPT records")
 			}
-			offsets = append(offsets, uint32(next+4))
+			offVal := next + 4
+			if offVal > math.MaxUint16 {
+				return written, errors.New("TTL offset out of range")
+			}
+			binary.BigEndian.PutUint16(dst[written*2:], uint16(offVal))
+			written++
 		}
 		off = end
 	}
-	return offsets, nil
-}
-
-// packResponseNoOpt packs m without any OPT records, leaving m untouched.
-// Extended RCODE bits (from m.Rcode or the OPT) are stored separately by item,
-// so the body message is packed with the low four RCODE bits only.
-func packResponseNoOpt(m *dns.Msg) ([]byte, error) {
-	if m == nil {
-		return nil, errors.New("nil dns msg")
+	if written*2 != len(dst) {
+		return written, fmt.Errorf("TTL offset count mismatch: got %d, want %d", written, len(dst)/2)
 	}
-	if m.IsEdns0() == nil && m.Rcode <= 0xF {
-		return m.Pack()
-	}
-	extra := m.Extra
-	if m.IsEdns0() != nil {
-		extra = make([]dns.RR, 0, len(m.Extra))
-		for _, r := range m.Extra {
-			if r != nil && r.Header().Rrtype != dns.TypeOPT {
-				extra = append(extra, r)
-			}
-		}
-	}
-	m2 := *m
-	m2.Extra = extra
-	m2.Rcode &= 0xF
-	return m2.Pack()
+	return written, nil
 }
 
 func findLastOPT(m *dns.Msg) *dns.OPT {
@@ -384,33 +422,91 @@ func popLastOPT(m *dns.Msg) *dns.OPT {
 	return nil
 }
 
-func newItemFromMsg(m *dns.Msg, upstreamOpt *dns.OPT, storedTime, expirationTime time.Time) (*item, error) {
+// newItemFromMsg creates an immutable cache item. msgKey is copied into the
+// item's data block, so the caller may reuse it immediately.
+func newItemFromMsg(msgKey []byte, m *dns.Msg, upstreamOpt *dns.OPT, storedTime, expirationTime time.Time) (*item, error) {
 	if m == nil {
 		return nil, errors.New("nil dns msg")
 	}
 	if m.Rcode < 0 || m.Rcode > 0xFFF {
 		return nil, errors.New("invalid dns rcode")
 	}
-	wire, err := packResponseNoOpt(m)
+
+	m2 := *m
+	if m.IsEdns0() != nil {
+		extra := make([]dns.RR, 0, len(m.Extra))
+		for _, rr := range m.Extra {
+			if rr != nil && rr.Header().Rrtype != dns.TypeOPT {
+				extra = append(extra, rr)
+			}
+		}
+		m2.Extra = extra
+	}
+	m2.Rcode &= 0xF
+
+	ttlCount := len(m2.Answer) + len(m2.Ns) + len(m2.Extra)
+	if ttlCount > math.MaxUint16 {
+		return nil, errors.New("too many resource records")
+	}
+
+	wireBuf := pool.GetBuf(m2.Len() + 1)
+	wire, err := m2.PackBuffer(*wireBuf)
 	if err != nil {
+		pool.ReleaseBuf(wireBuf)
 		return nil, err
 	}
-	offsets, err := parseTTLOffsets(wire)
-	if err != nil {
-		return nil, err
-	}
-	var opt *dns.OPT
+
+	optLen := 0
 	if upstreamOpt != nil {
-		opt = dns.Copy(upstreamOpt).(*dns.OPT)
+		optLen = dns.Len(upstreamOpt)
+		if optLen <= 0 || optLen > dns.MaxMsgSize {
+			pool.ReleaseBuf(wireBuf)
+			return nil, errors.New("invalid upstream OPT length")
+		}
 	}
-	return &item{
-		wire:           wire,
-		ttlOffsets:     offsets,
-		upperRcode:     byte(m.Rcode >> 4),
-		upstreamOpt:    opt,
-		storedTime:     storedTime,
-		expirationTime: expirationTime,
-	}, nil
+
+	total := len(msgKey) + len(wire) + 2*ttlCount + optLen
+	data := make([]byte, total)
+	copy(data, msgKey)
+	wireOff := len(msgKey)
+	copy(data[wireOff:], wire)
+
+	offsetBuf := data[wireOff+len(wire) : wireOff+len(wire)+2*ttlCount]
+	if _, err := writeTTLOffsets(wire, offsetBuf); err != nil {
+		pool.ReleaseBuf(wireBuf)
+		return nil, fmt.Errorf("failed to parse response TTLs: %w", err)
+	}
+
+	if upstreamOpt != nil {
+		optOff := wireOff + len(wire) + 2*ttlCount
+		hdr := upstreamOpt.Hdr
+		end, err := dns.PackRR(upstreamOpt, data, optOff, nil, false)
+		upstreamOpt.Hdr = hdr
+		if err == nil && (end != len(data) || len(data)-optOff < 11 ||
+			data[optOff] != 0 ||
+			binary.BigEndian.Uint16(data[optOff+1:optOff+3]) != dns.TypeOPT) {
+			err = errors.New("invalid upstream OPT record")
+		}
+		if err != nil {
+			pool.ReleaseBuf(wireBuf)
+			return nil, fmt.Errorf("failed to pack upstream OPT: %w", err)
+		}
+	}
+	pool.ReleaseBuf(wireBuf)
+
+	it := &item{
+		data:       data,
+		msgExp:     expirationTime.UnixNano(),
+		keyLen:     uint32(len(msgKey)),
+		wireLen:    uint32(len(wire)),
+		optLen:     uint32(optLen),
+		ttlCount:   uint16(ttlCount),
+		upperRcode: byte(m.Rcode >> 4),
+	}
+	if !storedTime.IsZero() {
+		it.storedAt = storedTime.UnixNano()
+	}
+	return it, nil
 }
 
 func min[T constraints.Ordered](a, b T) T {
@@ -422,12 +518,12 @@ func min[T constraints.Ordered](a, b T) T {
 
 // lookupCachedItem looks up msgKey and applies message expiration and lazy
 // cache rules. lazyTtl <= 0 disables lazy hits.
-func lookupCachedItem(msgKey string, backend *cache.Cache[key, *item], lazyTtl int) (it *item, fixedTTL uint32, lazyHit bool) {
-	v, _, ok := backend.Get(key(msgKey))
+func lookupCachedItem(msgKey []byte, backend *store, lazyTtl int, now int64) (it *item, fixedTTL uint32, lazyHit bool) {
+	v, ok := backend.get(msgKey, now)
 	if !ok || v == nil {
 		return nil, 0, false
 	}
-	if time.Now().Before(v.expirationTime) {
+	if now < v.msgExp {
 		return v, 0, false
 	}
 	if lazyTtl > 0 {
@@ -441,29 +537,33 @@ func lookupCachedItem(msgKey string, backend *cache.Cache[key, *item], lazyTtl i
 // lookupCachedItem and keeps the response packed until needed.
 // The returned msg includes a copy of the upstream OPT, matching the format
 // expected by Context.SetResponse.
-func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCacheEnabled bool, lazyTtl int) (*dns.Msg, bool) {
+func getRespFromCache(msgKey string, backend *store, lazyCacheEnabled bool, lazyTtl int) (*dns.Msg, bool) {
 	enableLazyTtl := 0
 	if lazyCacheEnabled {
 		enableLazyTtl = lazyTtl
 	}
-	it, fixedTTL, lazyHit := lookupCachedItem(msgKey, backend, enableLazyTtl)
+	it, fixedTTL, lazyHit := lookupCachedItem([]byte(msgKey), backend, enableLazyTtl, time.Now().UnixNano())
 	if it == nil {
 		return nil, false
 	}
-	id := binary.BigEndian.Uint16(it.wire[0:2])
+	wire := it.wire()
+	if len(wire) < 2 {
+		return nil, false
+	}
+	id := binary.BigEndian.Uint16(wire[0:2])
 	m := it.Unpack(id, fixedTTL)
 	if m == nil {
 		return nil, false
 	}
-	if it.upstreamOpt != nil {
-		m.Extra = append(m.Extra, dns.Copy(it.upstreamOpt))
+	if opt := it.UpstreamOpt(); opt != nil {
+		m.Extra = append(m.Extra, dns.Copy(opt))
 	}
 	return m, lazyHit
 }
 
-// saveRespToCache saves r to cache backend. It returns false if r
-// should not be cached and was skipped.
-func saveRespToCache(msgKey string, r *dns.Msg, upstreamOpt *dns.OPT, backend *cache.Cache[key, *item], lazyCacheTtl int) bool {
+// saveRespToCache saves r to the cache store. It returns false if r should not
+// be cached and was skipped.
+func saveRespToCache(msgKey []byte, r *dns.Msg, upstreamOpt *dns.OPT, backend *store, lazyCacheTtl int) bool {
 	if r == nil || r.Truncated {
 		return false
 	}
@@ -500,10 +600,10 @@ func saveRespToCache(msgKey string, r *dns.Msg, upstreamOpt *dns.OPT, backend *c
 		upstreamOpt = findLastOPT(r)
 	}
 	now := time.Now()
-	it, err := newItemFromMsg(r, upstreamOpt, now, now.Add(msgTtl))
+	it, err := newItemFromMsg(msgKey, r, upstreamOpt, now, now.Add(msgTtl))
 	if err != nil {
 		return false
 	}
-	backend.Store(key(msgKey), it, now.Add(cacheTtl))
+	backend.put(it, now.Add(cacheTtl).UnixNano(), now.UnixNano())
 	return true
 }
