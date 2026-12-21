@@ -21,6 +21,7 @@ package cache
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -719,4 +720,28 @@ func TestLazyUpdateInflightLimit(t *testing.T) {
 		t.Fatal("lazy update slot was not released")
 	}
 	c.endLazyUpdate("overflow")
+}
+func TestWriteDumpUsesStandardGzipHeader(t *testing.T) {
+	c := NewCache(&Args{Size: 1024}, Opts{})
+	defer c.Close()
+	resp, upstreamOpt := newWireTestResponse(t)
+	now := time.Now()
+	it, err := newItemFromMsg([]byte("k"), resp, upstreamOpt, now, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeItem("k", it, now.Add(time.Hour), c.backend)
+
+	var buf bytes.Buffer
+	if _, err := c.writeDump(&buf); err != nil {
+		t.Fatal(err)
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("dump is not standard gzip: %v", err)
+	}
+	defer gr.Close()
+	if gr.Name != dumpHeader {
+		t.Fatalf("gzip header name = %q, want %q", gr.Name, dumpHeader)
+	}
 }
