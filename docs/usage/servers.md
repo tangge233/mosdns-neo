@@ -31,8 +31,9 @@
 
 - 默认 `listen` 为 `127.0.0.1:53`，`idle_timeout` 默认 10 秒（建议显式配置）。
 - 支持 TCP 连接复用与查询流水线；全局限并发查询数（默认 4096），响应写超时 10 秒。
+- 客户端半关闭（FIN）时会先写完已接收查询的响应，再关闭连接。
 - `listen` 以 `@` 开头时使用 Unix domain socket（如 `@mosdns-dns`）。
-- 启用 TLS 后，TLS SNI 写入 `ServerMeta.ServerName`，可用于 `string_exp server_name ...`。
+- 启用 TLS 后，TLS SNI（转小写）写入 `ServerMeta.ServerName`，可用于 `string_exp server_name ...`。
 
 ## `http_server`（DoH）
 

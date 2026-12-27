@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/tangge233/mosdns-neo/pkg/dnsutils"
@@ -87,8 +88,12 @@ func ServeTCP(l net.Listener, h Handler, opts TCPServerOpts) error {
 		// handle connection
 		tcpConnCtx, cancelConn := context.WithCancelCause(listenerCtx)
 		go func() {
+			var queryWg sync.WaitGroup
 			defer c.Close()
-			defer cancelConn(errConnectionCtxCanceled)
+			defer func() {
+				queryWg.Wait()
+				cancelConn(errConnectionCtxCanceled)
+			}()
 
 			firstRead := true
 			for {
@@ -100,7 +105,7 @@ func ServeTCP(l net.Listener, h Handler, opts TCPServerOpts) error {
 				}
 				req, _, err := dnsutils.ReadMsgFromTCP(c)
 				if err != nil {
-					return // read err, close the connection
+					return // read err, close the connection after pending queries finish
 				}
 
 				// Try to get server name from tls conn.
@@ -115,7 +120,9 @@ func ServeTCP(l net.Listener, h Handler, opts TCPServerOpts) error {
 				case <-tcpConnCtx.Done():
 					return
 				}
+				queryWg.Add(1)
 				go func() {
+					defer queryWg.Done()
 					defer func() { <-querySem }()
 					var clientAddr netip.Addr
 					ta, ok := c.RemoteAddr().(*net.TCPAddr)
