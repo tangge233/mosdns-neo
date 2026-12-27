@@ -40,7 +40,7 @@ const (
 	defaultMaxDoQStreamsPerConn = 64
 	defaultMaxDoQConnections    = 1024
 	streamWriteTimeout          = time.Second * 5
-	doqExcessiveLoadErrorCode   = quic.StreamErrorCode(0x4)
+	doqExcessiveLoadErrorCode   = quic.StreamErrorCode(dnsutils.DoQExcessiveLoad)
 )
 
 type DoQServerOpts struct {
@@ -101,13 +101,13 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 		select {
 		case connSem <- struct{}{}:
 		default:
-			_ = c.CloseWithError(0, "excessive load")
+			_ = c.CloseWithError(quic.ApplicationErrorCode(dnsutils.DoQExcessiveLoad), "excessive load")
 			continue
 		}
 		connCtx, cancelConn := context.WithCancelCause(listenerCtx)
 		go func() {
 			defer func() { <-connSem }()
-			defer c.CloseWithError(0, "")
+			defer c.CloseWithError(quic.ApplicationErrorCode(dnsutils.DoQNoError), "")
 			defer cancelConn(errConnectionCtxCanceled)
 
 			var clientAddr netip.Addr
@@ -161,7 +161,7 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 						<-connStreamSem
 						<-streamSem
 						stream.Close()
-						stream.CancelRead(0) // TODO: Needs a proper error code.
+						stream.CancelRead(quic.StreamErrorCode(dnsutils.DoQNoError))
 					}()
 					// Avoid fragmentation attack.
 					stream.SetReadDeadline(time.Now().Add(streamReadTimeout))
@@ -170,7 +170,10 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 						return
 					}
 					// RFC 9250 4.2.1: DoQ queries and responses carry message ID 0.
-					req.Id = 0
+					if req.Id != 0 {
+						_ = c.CloseWithError(quic.ApplicationErrorCode(dnsutils.DoQProtocolError), "non-zero message ID")
+						return
+					}
 					queryMeta := QueryMeta{
 						ClientAddr: clientAddr,
 						ServerName: normalizeServerName(c.ConnectionState().TLS.ServerName),
@@ -187,6 +190,7 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 					_ = stream.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
 					if _, err := stream.Write(*resp); err != nil {
 						logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
+						stream.CancelWrite(quic.StreamErrorCode(dnsutils.DoQInternalError))
 					}
 				}(stream)
 			}

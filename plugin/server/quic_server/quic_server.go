@@ -28,6 +28,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/tangge233/mosdns-neo/coremain"
+	"github.com/tangge233/mosdns-neo/pkg/dnsutils"
 	"github.com/tangge233/mosdns-neo/pkg/server"
 	"github.com/tangge233/mosdns-neo/pkg/utils"
 	"github.com/tangge233/mosdns-neo/plugin/server/server_utils"
@@ -104,7 +105,7 @@ func StartServer(bp *coremain.BP, args *Args) (*QuicServer, error) {
 	if err := server.LoadCert(tlsConfig, args.Cert, args.Key); err != nil {
 		return nil, fmt.Errorf("failed to read tls cert, %w", err)
 	}
-	tlsConfig.NextProtos = []string{"doq"}
+	tlsConfig.NextProtos = []string{dnsutils.DoQALPN}
 
 	uc, err := net.ListenPacket("udp", args.Listen)
 	if err != nil {

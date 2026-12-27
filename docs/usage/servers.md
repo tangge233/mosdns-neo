@@ -76,5 +76,6 @@
 ```
 
 - 必须配置 `cert` 与 `key`；`listen` 必填（无内置默认地址）。
-- ALPN 为 `doq`，禁用 0-RTT 与单向流；`idle_timeout` 默认 30 秒；限制并发连接数（默认 1024）与流数量（全局 512、单连接 64）。
+- ALPN 为 `doq`，禁用 0-RTT 与单向流；`idle_timeout` 默认 30 秒；限制并发连接数（默认 1024）与流数量（全局 512、单连接 64），超限使用 `DOQ_EXCESSIVE_LOAD` 关闭连接或重置流。
+- 按 RFC 9250 校验查询消息 ID 必须为 0，非 0 时以 `DOQ_PROTOCOL_ERROR` 关闭连接；响应消息 ID 强制置 0。
 - 仅支持 UDP 地址。
