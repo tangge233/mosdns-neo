@@ -79,6 +79,18 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 	if q.Response || len(q.Question) != 1 || len(q.Answer)+len(q.Ns) > 0 || len(q.Extra) > 1 {
 		return nil
 	}
+	if opt := q.IsEdns0(); opt != nil && opt.Version() != 0 {
+		resp := badVersResponse(q, opt)
+		if serverMeta.FromUDP {
+			resp.Truncate(getValidUDPSize(opt))
+		}
+		payload, err := packer.Msg(resp)
+		if err != nil {
+			h.opts.Logger.Error("internal err: failed to pack badvers resp", zap.Error(err))
+			return nil
+		}
+		return payload
+	}
 
 	ddl := time.Now().Add(h.opts.QueryTimeout)
 	ctx, cancel := context.WithDeadline(ctx, ddl)
@@ -110,6 +122,10 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 	}
 	// We assume that our server is a forwarder.
 	resp.RecursionAvailable = true
+	if q := qCtx.Q(); q.Opcode == dns.OpcodeQuery {
+		resp.RecursionDesired = q.RecursionDesired
+		resp.CheckingDisabled = q.CheckingDisabled
+	}
 
 	// add respOpt back to resp
 	if respOpt := qCtx.RespOpt(); respOpt != nil {
@@ -155,8 +171,8 @@ func (h *EntryHandler) packPackedResponse(qCtx *query_context.Context, serverMet
 		return nil
 	}
 	// Forwarder responses always set RA. AppendWireResponse packs the stored
-	// response verbatim, so patch the header flags byte here.
-	out[3] |= 0x80
+	// response verbatim, so patch the header flags bytes here.
+	patchPackedResponseFlags(out, qCtx.Q())
 	if serverMeta.FromUDP {
 		udpSize := getValidUDPSize(qCtx.ClientOpt())
 		if len(out) > udpSize {
@@ -172,7 +188,44 @@ func (h *EntryHandler) packPackedResponse(qCtx *query_context.Context, serverMet
 }
 
 // opt can be nil.
-const maxEDNSUDPSize = 4096
+const (
+	maxEDNSUDPSize     = 4096
+	defaultEDNSUDPSize = 1200
+
+	dnsFlagRD = 0x01
+	dnsFlagRA = 0x80
+	dnsFlagCD = 0x10
+)
+
+func patchPackedResponseFlags(out []byte, q *dns.Msg) {
+	out[3] |= dnsFlagRA
+	if q.Opcode != dns.OpcodeQuery {
+		return
+	}
+	if q.RecursionDesired {
+		out[2] |= dnsFlagRD
+	} else {
+		out[2] &^= dnsFlagRD
+	}
+	if q.CheckingDisabled {
+		out[3] |= dnsFlagCD
+	} else {
+		out[3] &^= dnsFlagCD
+	}
+}
+
+func badVersResponse(q *dns.Msg, clientOpt *dns.OPT) *dns.Msg {
+	resp := new(dns.Msg)
+	resp.SetReply(q)
+	resp.Rcode = dns.RcodeBadVers
+	resp.RecursionAvailable = true
+	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: defaultEDNSUDPSize}}
+	if clientOpt.Do() {
+		opt.SetDo()
+	}
+	resp.Extra = append(resp.Extra, opt)
+	return resp
+}
 
 func getValidUDPSize(opt *dns.OPT) int {
 	var s uint16

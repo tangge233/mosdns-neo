@@ -65,12 +65,12 @@ plugins:               # 插件列表，按顺序初始化
 
 每个服务端插件通过一个 `entry`（可执行插件 tag）处理查询，处理流程：
 
-1. 入口校验：查询必须是响应标志未置位、恰好 1 个问题、Answer/Ns 为空、Extra 数量 ≤ 1；不合法时直接丢弃/断开连接（UDP 不回复，TCP 断开，DoH 返回 500，DoQ 关闭流）。
+1. 入口校验：查询必须是响应标志未置位、恰好 1 个问题、Answer/Ns 为空、Extra 数量 ≤ 1；不合法时直接丢弃/断开连接（UDP 不回复，TCP 断开，DoH 返回 500，DoQ 关闭流）。EDNS 版本非 0 时按 RFC 6891 返回 `BADVERS`（OPT 版本为 0），不执行 `entry`。
 2. 为每个查询创建默认 **5 秒**超时的上下文。
 3. 执行 `entry`：
    - `entry` 返回错误 → 返回 `SERVFAIL`。
    - `entry` 正常结束但没有响应 → 返回 `REFUSED`。
-4. 响应统一设置 `RA=1`；若客户端带 EDNS OPT，则附加 `RespOpt`。
+4. 响应统一设置 `RA=1` 并复制查询的 RD/CD 位；若客户端带 EDNS OPT，则附加 `RespOpt`。
 5. UDP 响应按客户端声明的 EDNS UDP 大小截断（最小 512、最大 4096 字节）。
 
 `ServerMeta` 中可被匹配器读取的字段：

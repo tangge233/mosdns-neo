@@ -112,6 +112,69 @@ var (
 	testTCPPacker = server.PayloadPacker{Msg: pool.PackTCPBuffer, Wire: pool.PackTCPRawBuffer}
 )
 
+func TestEntryHandlerEDNSVersionAndCDBit(t *testing.T) {
+	t.Run("unsupported_edns_version_returns_badvers", func(t *testing.T) {
+		entryCalled := false
+		h := NewEntryHandler(EntryHandlerOpts{Entry: sequence.ExecutableFunc(func(context.Context, *query_context.Context) error {
+			entryCalled = true
+			return nil
+		})})
+		q := newTestQuery(1232)
+		q.IsEdns0().SetVersion(1)
+		payload := h.Handle(context.Background(), q, server.QueryMeta{FromUDP: true}, testUDPPacker)
+		if payload == nil {
+			t.Fatal("Handle returned nil")
+		}
+		defer pool.ReleaseBuf(payload)
+		if entryCalled {
+			t.Fatal("entry executed for unsupported EDNS version")
+		}
+		resp := new(dns.Msg)
+		if err := resp.Unpack(*payload); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Rcode != dns.RcodeBadVers {
+			t.Fatalf("rcode = %d, want BADVERS", resp.Rcode)
+		}
+		if opt := resp.IsEdns0(); opt == nil || opt.Version() != 0 {
+			t.Fatalf("response OPT = %v, want version 0", opt)
+		}
+		if !resp.RecursionAvailable || resp.Id != q.Id {
+			t.Fatalf("unexpected response header: id=%#x ra=%v", resp.Id, resp.RecursionAvailable)
+		}
+	})
+
+	t.Run("preserves_client_cd_bit", func(t *testing.T) {
+		h := NewEntryHandler(EntryHandlerOpts{Entry: sequence.ExecutableFunc(func(_ context.Context, qCtx *query_context.Context) error {
+			q := qCtx.Q()
+			r := new(dns.Msg)
+			r.SetReply(q)
+			r.RecursionDesired = false
+			r.CheckingDisabled = false
+			qCtx.SetResponse(r)
+			return nil
+		})})
+		q := newTestQuery(0)
+		q.RecursionDesired = true
+		q.CheckingDisabled = true
+		payload := h.Handle(context.Background(), q, server.QueryMeta{}, testUDPPacker)
+		if payload == nil {
+			t.Fatal("Handle returned nil")
+		}
+		defer pool.ReleaseBuf(payload)
+		resp := new(dns.Msg)
+		if err := resp.Unpack(*payload); err != nil {
+			t.Fatal(err)
+		}
+		if !resp.RecursionDesired {
+			t.Fatal("response RD bit was not copied from query")
+		}
+		if !resp.CheckingDisabled {
+			t.Fatal("response CD bit was not copied from query")
+		}
+	})
+}
+
 func TestEntryHandlerPackedResponseFastPath(t *testing.T) {
 	t.Run("udp", func(t *testing.T) {
 		packed := newTestPackedResponse(t, 2)
@@ -171,6 +234,32 @@ func TestEntryHandlerPackedResponseFastPath(t *testing.T) {
 		}
 		if resp.IsEdns0() != nil {
 			t.Fatalf("unexpected OPT without client EDNS0: %v", resp.IsEdns0())
+		}
+	})
+
+	t.Run("packed_response_preserves_cd_bit", func(t *testing.T) {
+		packed := newTestPackedResponse(t, 1)
+		h := NewEntryHandler(EntryHandlerOpts{Entry: sequence.ExecutableFunc(func(_ context.Context, qCtx *query_context.Context) error {
+			qCtx.SetPackedResponse(packed, 0, nil)
+			return nil
+		})})
+		q := newTestQuery(0)
+		q.RecursionDesired = false
+		q.CheckingDisabled = true
+		payload := h.Handle(context.Background(), q, server.QueryMeta{}, testUDPPacker)
+		if payload == nil {
+			t.Fatal("Handle returned nil")
+		}
+		defer pool.ReleaseBuf(payload)
+		resp := new(dns.Msg)
+		if err := resp.Unpack(*payload); err != nil {
+			t.Fatal(err)
+		}
+		if resp.RecursionDesired {
+			t.Fatal("packed response RD bit was not copied from query")
+		}
+		if !resp.CheckingDisabled {
+			t.Fatal("packed response CD bit was not copied from query")
 		}
 	})
 
