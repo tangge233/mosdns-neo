@@ -4,15 +4,15 @@
 
 ## 文档
 
-完整的配置说明、插件参数与使用方式见：[使用文档](docs/usage/index.md)
+完整的配置说明、插件参数与使用方式见 [使用文档](docs/usage/index.md)。
 
-上游项目的历史文档：[mosdns wiki](https://irine-sistiana.gitbook.io/mosdns-wiki/)
+上游项目的历史文档见 [mosdns wiki](https://irine-sistiana.gitbook.io/mosdns-wiki/)。
 
 ## 快速开始
 
 ### Docker 镜像
 
-镜像地址：`ghcr.io/tangge233/mosdns-neo:latest`
+镜像地址为 `ghcr.io/tangge233/mosdns-neo:latest`。
 
 ```bash
 docker pull ghcr.io/tangge233/mosdns-neo:latest
@@ -28,15 +28,36 @@ docker run -d --name mosdns-neo \
   ghcr.io/tangge233/mosdns-neo:latest
 ```
 
-镜像默认工作目录为 `/etc/mosdns`，入口命令等价于 `mosdns-neo start --dir /etc/mosdns`。若需自定义参数，可在镜像名后追加，例如：
+镜像默认工作目录为 `/etc/mosdns`，入口命令等价于 `mosdns-neo start --dir /etc/mosdns`。如需自定义参数，可在镜像名后追加，例如：
 
 ```bash
 docker run ... ghcr.io/tangge233/mosdns-neo:latest start --dir /etc/mosdns -c config.yaml
 ```
 
+也可以使用 Docker Compose 启动。将以下内容保存为 `compose.yaml`：
+
+```yaml
+services:
+  mosdns-neo:
+    image: ghcr.io/tangge233/mosdns-neo:latest
+    container_name: mosdns-neo
+    restart: unless-stopped
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+    volumes:
+      - /etc/mosdns:/etc/mosdns
+```
+
+然后在保存 `compose.yaml` 的目录中运行：
+
+```bash
+docker compose up -d
+```
+
 ### 预编译二进制
 
-从 [release](https://github.com/tangge233/mosdns-neo/releases) 下载对应平台的文件，生成配置并启动：
+从 [Releases](https://github.com/tangge233/mosdns-neo/releases) 下载对应平台的文件，生成配置并启动：
 
 ```bash
 ./mosdns-neo config gen config.yaml
@@ -61,7 +82,7 @@ mosdns-neo service install [-d working_dir] [-c config.yaml]
 mosdns-neo probe conn-reuse tcp://127.0.0.1
 ```
 
-更多命令行、配置与插件用法详见 [使用文档](docs/usage/index.md)。
+更多命令行、配置与插件用法见 [使用文档](docs/usage/index.md)。
 
 ## 致谢
 
@@ -69,4 +90,4 @@ mosdns-neo probe conn-reuse tcp://127.0.0.1
 
 ## 许可证
 
-本项目基于 GPLv3 许可证发布，详见 [LICENSE](LICENSE)。
+本项目基于 GNU 通用公共许可证第 3 版（GPLv3）发布，详见 [LICENSE](LICENSE)。
