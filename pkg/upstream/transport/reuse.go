@@ -21,6 +21,7 @@ package transport
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
@@ -107,10 +108,14 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]
 
 		queryPayload, err := copyMsgWithLenHdr(m)
 		if err != nil {
+			c.closeWithErr(err)
 			return nil, err
 		}
+		orgID := binary.BigEndian.Uint16((*queryPayload)[2:])
+		assignedID := randomQID()
+		binary.BigEndian.PutUint16((*queryPayload)[2:], assignedID)
 
-		resp, err := c.exchange(ctx, queryPayload)
+		resp, err := c.exchange(ctx, queryPayload, assignedID)
 		pool.ReleaseBuf(queryPayload)
 		if err != nil {
 			if !isNewConn && retry < maxRetry && ctx.Err() == nil {
@@ -119,6 +124,7 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]
 			}
 			return nil, err
 		}
+		binary.BigEndian.PutUint16(*resp, orgID)
 		return resp, nil
 	}
 }
@@ -156,6 +162,7 @@ func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, err
 		case dialChan <- dialRes{c: rc, err: err}:
 		case <-callCtx.Done(): // caller canceled getNewConn() call
 			if rc != nil { // put this conn to pool
+				rc.c.SetReadDeadline(time.Now().Add(t.idleTimeout))
 				t.setIdle(rc)
 			}
 		}
@@ -240,13 +247,18 @@ func (t *ReuseConnTransport) Close() error {
 	return nil
 }
 
+type reusableConnWaiter struct {
+	qid      uint16
+	respChan chan *[]byte
+}
+
 type reusableConn struct {
 	c NetConn
 	t *ReuseConnTransport
 
 	m           sync.Mutex
 	idleSince   time.Time
-	waitingResp chan *[]byte
+	waitingResp *reusableConnWaiter
 
 	closeOnce   sync.Once
 	closeNotify chan struct{}
@@ -285,11 +297,11 @@ func (c *reusableConn) readLoop() {
 		}
 
 		c.m.Lock()
-		respChan := c.waitingResp
+		waiter := c.waitingResp
 		c.waitingResp = nil
 		c.m.Unlock()
 
-		if respChan == nil {
+		if waiter == nil || binary.BigEndian.Uint16(*resp) != waiter.qid {
 			pool.ReleaseBuf(resp)
 			c.closeWithErr(errUnexpectedResp)
 			return
@@ -302,7 +314,7 @@ func (c *reusableConn) readLoop() {
 		c.t.setIdle(c)
 
 		select {
-		case respChan <- resp:
+		case waiter.respChan <- resp:
 		default:
 			panic("bug: respChan has buffer, we shouldn't reach here")
 		}
@@ -336,14 +348,14 @@ func (c *reusableConn) closeWithErrByTransport(err error) {
 	})
 }
 
-func (c *reusableConn) exchange(ctx context.Context, q *[]byte) (*[]byte, error) {
+func (c *reusableConn) exchange(ctx context.Context, q *[]byte, qid uint16) (*[]byte, error) {
 	respChan := make(chan *[]byte, 1)
 	c.m.Lock()
 	if c.waitingResp != nil {
 		c.m.Unlock()
 		panic("bug: reusableConn: concurrent exchange calls")
 	}
-	c.waitingResp = respChan
+	c.waitingResp = &reusableConnWaiter{qid: qid, respChan: respChan}
 	c.m.Unlock()
 
 	waitRespTimeout := reuseConnQueryTimeout
@@ -363,6 +375,8 @@ func (c *reusableConn) exchange(ctx context.Context, q *[]byte) (*[]byte, error)
 	case <-c.closeNotify:
 		return nil, c.closeErr
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
+		err := context.Cause(ctx)
+		c.closeWithErr(err)
+		return nil, err
 	}
 }
