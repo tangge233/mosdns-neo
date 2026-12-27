@@ -21,6 +21,8 @@ package http_server
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -99,6 +101,11 @@ func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
 		mux.Handle(entry.Path, hh)
 	}
 
+	tlsConfig, err := newServerTLSConfig(args.Cert, args.Key)
+	if err != nil {
+		return nil, err
+	}
+
 	socketOpt := server_utils.ListenerSocketOpts{
 		SO_REUSEPORT: true,
 		SO_RCVBUF:    64 * 1024,
@@ -130,6 +137,7 @@ func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
 	})
 	hs := &http.Server{
 		Handler:           handler,
+		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: time.Second * 5,
 		ReadTimeout:       time.Second * 10,
 		WriteTimeout:      time.Second * 15,
@@ -145,8 +153,8 @@ func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
 
 	go func() {
 		var err error
-		if len(args.Key)+len(args.Cert) > 0 {
-			err = hs.ServeTLS(l, args.Cert, args.Key)
+		if tlsConfig != nil {
+			err = hs.ServeTLS(l, "", "")
 		} else {
 			err = hs.Serve(l)
 		}
@@ -156,4 +164,18 @@ func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
 		args:   args,
 		server: hs,
 	}, nil
+}
+
+func newServerTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("http_server requires both cert and key")
+	}
+	tlsConfig := new(tls.Config)
+	if err := server.LoadCert(tlsConfig, certFile, keyFile); err != nil {
+		return nil, fmt.Errorf("failed to read tls cert, %w", err)
+	}
+	return tlsConfig, nil
 }

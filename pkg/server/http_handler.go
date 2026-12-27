@@ -114,7 +114,7 @@ func (h *HttpHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		queryMeta.UrlPath = u.Path
 	}
 	if tlsStat := req.TLS; tlsStat != nil {
-		queryMeta.ServerName = tlsStat.ServerName
+		queryMeta.ServerName = normalizeServerName(tlsStat.ServerName)
 	}
 	resp := h.dnsHandler.Handle(req.Context(), q, queryMeta, rawPayloadPacker)
 	if resp == nil {
@@ -131,12 +131,15 @@ func (h *HttpHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func readClientAddrFromXFF(s string) (netip.Addr, error) {
 	if i := strings.IndexRune(s, ','); i > 0 {
-		return netip.ParseAddr(s[:i])
+		s = s[:i]
 	}
-	return netip.ParseAddr(s)
+	return netip.ParseAddr(strings.TrimSpace(s))
 }
 
-var errInvalidMediaType = errors.New("missing or invalid media type header")
+var (
+	errInvalidMediaType    = errors.New("missing or invalid media type header")
+	errRequestBodyTooLarge = errors.New("request body exceeds maximum DNS message size")
+)
 
 var bufPool = pool.NewBytesBufPool(512)
 
@@ -183,9 +186,12 @@ func ReadMsgFromReq(req *http.Request) (*dns.Msg, error) {
 
 		buf := bufPool.Get()
 		defer bufPool.Release(buf)
-		_, err := buf.ReadFrom(io.LimitReader(req.Body, dns.MaxMsgSize))
+		_, err := buf.ReadFrom(io.LimitReader(req.Body, int64(dns.MaxMsgSize)+1))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read request body: %w", err)
+		}
+		if buf.Len() > dns.MaxMsgSize {
+			return nil, errRequestBodyTooLarge
 		}
 		b = buf.Bytes()
 	default:

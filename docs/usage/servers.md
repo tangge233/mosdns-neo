@@ -51,16 +51,16 @@
         exec: main
 ```
 
-- 支持 HTTP/1.1 与 HTTP/2；配置 `cert`/`key` 时启用 HTTPS（否则明文 HTTP）。不支持 HTTP/3 服务端。
+- 支持 HTTP/1.1 与 HTTP/2；同时配置 `cert`/`key` 时启用 HTTPS（否则明文 HTTP），证书在启动前加载校验。不支持 HTTP/3 服务端。
 - `listen` 必填（无内置默认地址）。
 - `entries` 中每个路径映射到独立 `exec`；路径必须为非空且以 `/` 开头，不能重复。
 - 同时支持 RFC 8484：
   - `GET /dns-query?dns=<base64url>`，需 `Accept` 包含 `application/dns-message`。
-  - `POST /dns-query`，需 `Content-Type: application/dns-message`（允许带参数，如 `charset`）。
+  - `POST /dns-query`，需 `Content-Type: application/dns-message`（允许带参数，如 `charset`）；请求体超过 65535 字节返回 400。
   - 响应 `Content-Type: application/dns-message`；请求无效返回 400，处理无响应返回 500。
-- `src_ip_header`：从指定请求头（取第一个逗号分隔的 IP）读取客户端地址；解析失败返回 400。不配置时使用连接对端地址。仅当连接对端是回环/私有/链路本地地址（或 Unix socket）时才信任该请求头，公网来源伪造的转发头会被忽略。
+- `src_ip_header`：从指定请求头（取第一个逗号分隔的 IP，忽略首尾空白）读取客户端地址；解析失败返回 400。不配置时使用连接对端地址。仅当连接对端是回环/私有/链路本地地址（或 Unix socket）时才信任该请求头，公网来源伪造的转发头会被忽略。
 - `idle_timeout` 默认 30 秒；服务另设 `5s` 请求头超时、`10s` 读取超时、`15s` 写入超时、`16 KiB` 请求头上限，并限制并发查询数（超出返回 503）。
-- DoH 请求路径写入 `ServerMeta.UrlPath`，TLS SNI 写入 `ServerMeta.ServerName`。
+- DoH 请求路径写入 `ServerMeta.UrlPath`，TLS SNI（转小写）写入 `ServerMeta.ServerName`。
 - `listen` 以 `@` 开头时使用 Unix domain socket。
 
 ## `quic_server`（DoQ）
