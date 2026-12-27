@@ -23,3 +23,193 @@ release/
 
 # test utils
 testutils/
+
+# Begin of agents
+
+# Claude Code (Anthropic)
+CLAUDE.md
+.claude/
+
+# OpenAI Codex CLI
+AGENTS.override.md
+codex.md
+.codex/
+
+# Google Gemini CLI
+GEMINI.md
+.gemini/
+
+# Cursor (Anysphere)
+.cursor/
+.cursorrules
+.cursorignore
+.cursorindexingignore
+
+# Windsurf (Codeium)
+.windsurf/
+.windsurfrules
+
+# GitHub Copilot
+# .github/copilot-instructions.md lives in tracked .github config; uncomment to ignore it.
+# .github/copilot-instructions.md
+# .github/instructions/
+.copilotignore
+
+# Aider
+.aider*
+.aiderignore
+
+# Continue.dev
+.continue/
+.continuerules
+
+# Cline
+.cline/
+.clinerules
+.clinerules/
+.clineignore
+cline_docs/
+
+# Roo Code
+.roo/
+.roorules
+.roorules-*
+.rooignore
+.roomodes
+.rooprotected
+
+# Amazon Q Developer
+.amazonq/
+
+# Tabnine
+.tabnine_root
+.tabnine
+.tabnine/
+
+# JetBrains Junie
+.junie/
+
+# Sourcegraph Cody
+.cody/
+
+# Augment Code
+.augment/
+.augmentignore
+
+# Devin (Cognition)
+REVIEW.md
+.cognition/
+
+# Trae
+.trae/
+
+# Zed AI
+.zed/
+
+# Bolt.new
+.bolt/
+
+# CodeRabbit
+.coderabbit.yaml
+
+# Qodo (formerly CodiumAI)
+.codiumai.toml
+.ai_config.toml
+.pr_agent.toml
+
+# Sweep AI
+sweep.yaml
+
+# Plandex
+.plandex/
+
+# GPT Engineer
+.gpteng/
+
+# Mentat
+.mentat-config.json
+
+# OpenHands
+.openhands/
+
+# Goose
+.goose/
+
+# Kilo Code
+.kilocode/
+
+# Kiro CLI
+.kiro/
+
+# CodeBuddy
+.codebuddy/
+
+# Command Code
+.commandcode/
+
+# Cortex Code
+.cortex/
+
+# Crush
+.crush/
+
+# Droid (Factory)
+.factory/
+
+# iFlow CLI
+.iflow/
+
+# Kode
+.kode/
+
+# MCPJam
+.mcpjam/
+
+# Mistral Vibe
+.vibe/
+
+# Mux
+.mux/
+
+# Pi
+.pi/
+
+# Qoder
+.qoder/
+
+# Qwen Code
+.qwen/
+
+# Zencoder
+.zencoder/
+
+# Neovate
+.neovate/
+
+# Pochi
+.pochi/
+
+# AdaL
+.adal/
+
+# Spec-Kit
+.specify/
+specs/
+
+# Flowchad
+.flowchad/
+
+# Vercel Skills CLI
+.agents/
+skills-lock.json
+
+# WorkBuddy
+.workbuddy/
+
+# ZCode
+.zcode/
+
+# OpenCode (local state; shared opencode.json remains trackable)
+.opencode/
+
+# End of agents
