@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -71,7 +72,8 @@ func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger) (*Up
 }
 
 var (
-	bufPool4k = pool.NewBytesBufPool(4096)
+	bufPool4k           = pool.NewBytesBufPool(4096)
+	errResponseTooLarge = errors.New("http response body exceeds maximum DNS message size")
 )
 
 func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, error) {
@@ -159,9 +161,12 @@ func (u *Upstream) exchange(ctx context.Context, dnsQuery string) (*[]byte, erro
 
 	bb := bufPool4k.Get()
 	defer bufPool4k.Release(bb)
-	_, err = bb.ReadFrom(io.LimitReader(resp.Body, dns.MaxMsgSize))
+	_, err = bb.ReadFrom(io.LimitReader(resp.Body, int64(dns.MaxMsgSize)+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read http body: %w", err)
+	}
+	if bb.Len() > dns.MaxMsgSize {
+		return nil, errResponseTooLarge
 	}
 	if bb.Len() < dnsutils.DnsHeaderLen {
 		return nil, dnsutils.ErrPayloadTooSmall

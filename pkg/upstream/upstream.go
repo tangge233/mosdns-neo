@@ -36,6 +36,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/tangge233/mosdns-neo/mlog"
+	"github.com/tangge233/mosdns-neo/pkg/dnsutils"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/upstream/bootstrap"
 	"github.com/tangge233/mosdns-neo/pkg/upstream/doh"
@@ -47,6 +48,7 @@ import (
 
 const (
 	tlsHandshakeTimeout    = time.Second * 3
+	defaultDialTimeout     = time.Second * 5
 	udpPipelineTargetConns = 8
 
 	// Maximum number of concurrent queries in one pipeline connection.
@@ -240,6 +242,14 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			return nil, err
 		}
 
+		withTimeout := func(dial func(context.Context) (net.Conn, error)) func(context.Context) (net.Conn, error) {
+			return func(ctx context.Context) (net.Conn, error) {
+				dialCtx, cancel := context.WithTimeout(ctx, defaultDialTimeout)
+				defer cancel()
+				return dial(dialCtx)
+			}
+		}
+
 		// Socks5 enabled.
 		if s5Addr := opt.Socks5; len(s5Addr) > 0 {
 			socks5Dialer, err := proxy.SOCKS5("tcp", s5Addr, nil, dialer)
@@ -249,17 +259,17 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 
 			contextDialer := socks5Dialer.(proxy.ContextDialer)
 			dialAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
-			return func(ctx context.Context) (net.Conn, error) {
+			return withTimeout(func(ctx context.Context) (net.Conn, error) {
 				return contextDialer.DialContext(ctx, "tcp", dialAddr)
-			}, nil
+			}), nil
 		}
 
 		if _, err := netip.ParseAddr(host); err == nil {
 			// Host is an ip addr. No need to resolve it.
 			dialAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
-			return func(ctx context.Context) (net.Conn, error) {
+			return withTimeout(func(ctx context.Context) (net.Conn, error) {
 				return dialer.DialContext(ctx, "tcp", dialAddr)
-			}, nil
+			}), nil
 		} else {
 			if dialAddrMustBeIp {
 				return nil, errors.New("addr must be an ip address")
@@ -271,13 +281,13 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 					return nil, err
 				}
 
-				return func(ctx context.Context) (net.Conn, error) {
+				return withTimeout(func(ctx context.Context) (net.Conn, error) {
 					dialAddr, err := bs.GetAddrPortStr(ctx)
 					if err != nil {
 						return nil, fmt.Errorf("bootstrap failed, %w", err)
 					}
 					return dialer.DialContext(ctx, "tcp", dialAddr)
-				}, nil
+				}), nil
 			} else if bootstrapAp.IsValid() {
 				// Bootstrap enabled.
 				bs, err := bootstrap.New(host, port, bootstrapAp, opt.BootstrapVer, opt.Logger)
@@ -285,19 +295,19 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 					return nil, err
 				}
 
-				return func(ctx context.Context) (net.Conn, error) {
+				return withTimeout(func(ctx context.Context) (net.Conn, error) {
 					dialAddr, err := bs.GetAddrPortStr(ctx)
 					if err != nil {
 						return nil, fmt.Errorf("bootstrap failed, %w", err)
 					}
 					return dialer.DialContext(ctx, "tcp", dialAddr)
-				}, nil
+				}), nil
 			} else {
 				// Bootstrap disabled.
 				dialAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
-				return func(ctx context.Context) (net.Conn, error) {
+				return withTimeout(func(ctx context.Context) (net.Conn, error) {
 					return dialer.DialContext(ctx, "tcp", dialAddr)
-				}, nil
+				}), nil
 			}
 		}
 	}
@@ -454,27 +464,14 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 				return nil, fmt.Errorf("failed to init udp addr bootstrap, %w", err)
 			}
 
-			lc := net.ListenConfig{Control: getSocketControlFunc(socketOpts{so_mark: opt.SoMark, bind_to_device: opt.BindToDevice})}
-			conn, err := lc.ListenPacket(context.Background(), "udp", "")
+			quicTransport, conn, err := newClientQuicTransport(opt, nil)
 			if err != nil {
-				return nil, fmt.Errorf("failed to init udp socket for quic, %w", err)
+				return nil, err
 			}
-			quicTransport := &quic.Transport{
-				Conn: conn,
-			}
-			quicConfig := newDefaultClientQuicConfig()
-			quicConfig.MaxIdleTimeout = idleConnTimeout
-
 			h3Transport := &http3.Transport{
-				TLSClientConfig: opt.TLSConfig,
-				QUICConfig:      quicConfig,
-				Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-					ua, err := udpBootstrap(ctx)
-					if err != nil {
-						return nil, err
-					}
-					return quicTransport.DialEarly(ctx, ua, tlsCfg, cfg)
-				},
+				TLSClientConfig:        opt.TLSConfig,
+				QUICConfig:             newClientQuicConfig(idleConnTimeout),
+				Dial:                   newHTTP3DialFunc(quicTransport, udpBootstrap, defaultDialTimeout),
 				MaxResponseHeaderBytes: 4 * 1024,
 			}
 			t = h3Transport
@@ -538,15 +535,9 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 		if len(tlsConfig.ServerName) == 0 {
 			tlsConfig.ServerName = tryExtractHost(addrURL.Host)
 		}
-		tlsConfig.NextProtos = []string{"doq"}
+		tlsConfig.NextProtos = []string{dnsutils.DoQALPN}
 
-		quicConfig := newDefaultClientQuicConfig()
-		if opt.IdleTimeout > 0 {
-			quicConfig.MaxIdleTimeout = opt.IdleTimeout
-		}
-		// Don't accept stream.
-		quicConfig.MaxIncomingStreams = -1
-		quicConfig.MaxIncomingUniStreams = -1
+		quicConfig := newDoQClientQuicConfig(opt.IdleTimeout)
 
 		udpBootstrap, err := newUdpAddrResolveFunc(defaultPort)
 		if err != nil {
@@ -562,15 +553,9 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			statelessResetKey = (*quic.StatelessResetKey)(srk)
 		}
 
-		lc := net.ListenConfig{Control: getSocketControlFunc(socketOpts{so_mark: opt.SoMark, bind_to_device: opt.BindToDevice})}
-		uc, err := lc.ListenPacket(context.Background(), "udp", "")
+		t, uc, err := newClientQuicTransport(opt, statelessResetKey)
 		if err != nil {
-			return nil, fmt.Errorf("failed to init udp socket for quic, %w", err)
-		}
-
-		t := &quic.Transport{
-			Conn:              uc,
-			StatelessResetKey: statelessResetKey,
+			return nil, err
 		}
 
 		dialDnsConn := func(ctx context.Context) (transport.DnsConn, error) {
@@ -578,17 +563,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			if err != nil {
 				return nil, fmt.Errorf("bootstrap failed, %w", err)
 			}
-
-			// This is a workaround to
-			// 1. recover from strange 0rtt rejected err.
-			// 2. avoid NextConnection might block forever.
-			// TODO: Remove this workaround.
-			var c *quic.Conn
-			ec, err := t.DialEarly(ctx, ua, tlsConfig, quicConfig)
-			if err != nil {
-				return nil, err
-			}
-			c, err = ec.NextConnection(ctx)
+			c, err := t.Dial(ctx, ua, tlsConfig, quicConfig)
 			if err != nil {
 				return nil, err
 			}
@@ -697,20 +672,4 @@ func (u *dohWithClose) Close() error {
 		return u.closer.Close()
 	}
 	return nil
-}
-
-func newDefaultClientQuicConfig() *quic.Config {
-	return &quic.Config{
-		TokenStore: quic.NewLRUTokenStore(4, 8),
-
-		// Dns does not need large amount of io, so the rx/tx windows are small.
-		InitialStreamReceiveWindow:     4 * 1024,
-		MaxStreamReceiveWindow:         4 * 1024,
-		InitialConnectionReceiveWindow: 8 * 1024,
-		MaxConnectionReceiveWindow:     64 * 1024,
-
-		MaxIdleTimeout:       time.Second * 30,
-		KeepAlivePeriod:      time.Second * 25,
-		HandshakeIdleTimeout: tlsHandshakeTimeout,
-	}
 }

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -14,11 +15,8 @@ const (
 	quicQueryTimeout = time.Second * 6
 )
 
-const (
-	// RFC 9250 4.3. DoQ Error Codes
-	_DOQ_NO_ERROR          = quic.StreamErrorCode(0x0)
-	_DOQ_INTERNAL_ERROR    = quic.StreamErrorCode(0x1)
-	_DOQ_REQUEST_CANCELLED = quic.StreamErrorCode(0x3)
+var (
+	errDoQNonZeroMessageID = errors.New("doq: non-zero response message ID")
 )
 
 var _ DnsConn = (*QuicDnsConn)(nil)
@@ -32,7 +30,7 @@ func NewQuicDnsConn(c *quic.Conn) *QuicDnsConn {
 }
 
 func (c *QuicDnsConn) Close() error {
-	return c.c.CloseWithError(0, "")
+	return c.c.CloseWithError(quic.ApplicationErrorCode(dnsutils.DoQNoError), "")
 }
 
 func (c *QuicDnsConn) ReserveNewQuery() (_ ReservedExchanger, closed bool) {
@@ -42,15 +40,19 @@ func (c *QuicDnsConn) ReserveNewQuery() (_ ReservedExchanger, closed bool) {
 	default:
 	}
 	s, err := c.c.OpenStream()
-	// We just checked the connection is alive. So we are assuming the error
-	// is caused by reaching the peer's stream limit.
 	if err != nil {
+		select {
+		case <-c.c.Context().Done():
+			return nil, true
+		default:
+		}
 		return nil, false
 	}
-	return &quicReservedExchanger{stream: s}, false
+	return &quicReservedExchanger{conn: c.c, stream: s}, false
 }
 
 type quicReservedExchanger struct {
+	conn   *quic.Conn
 	stream *quic.Stream
 }
 
@@ -61,8 +63,8 @@ func (ote *quicReservedExchanger) ExchangeReserved(ctx context.Context, q []byte
 
 	payload, err := copyMsgWithLenHdr(q)
 	if err != nil {
-		stream.CancelWrite(_DOQ_REQUEST_CANCELLED)
-		stream.CancelRead(_DOQ_REQUEST_CANCELLED)
+		stream.CancelWrite(quic.StreamErrorCode(dnsutils.DoQRequestCancelled))
+		stream.CancelRead(quic.StreamErrorCode(dnsutils.DoQRequestCancelled))
 		return nil, err
 	}
 
@@ -78,8 +80,8 @@ func (ote *quicReservedExchanger) ExchangeReserved(ctx context.Context, q []byte
 	_, err = stream.Write(*payload)
 	pool.ReleaseBuf(payload)
 	if err != nil {
-		stream.CancelRead(_DOQ_REQUEST_CANCELLED)
-		stream.CancelWrite(_DOQ_REQUEST_CANCELLED)
+		stream.CancelRead(quic.StreamErrorCode(dnsutils.DoQRequestCancelled))
+		stream.CancelWrite(quic.StreamErrorCode(dnsutils.DoQRequestCancelled))
 		return nil, err
 	}
 
@@ -103,21 +105,38 @@ func (ote *quicReservedExchanger) ExchangeReserved(ctx context.Context, q []byte
 
 	select {
 	case <-ctx.Done():
-		stream.CancelRead(_DOQ_REQUEST_CANCELLED)
+		stream.CancelRead(quic.StreamErrorCode(dnsutils.DoQRequestCancelled))
 		return nil, context.Cause(ctx)
 	case r := <-rc:
-		resp := r.resp
-		err := r.err
-		if resp != nil {
-			binary.BigEndian.PutUint16((*resp), orgQid)
+		if r.err != nil {
+			stream.CancelRead(quic.StreamErrorCode(dnsutils.DoQNoError))
+			return nil, r.err
 		}
-		stream.CancelRead(_DOQ_NO_ERROR)
-		return resp, err
+		if err := applyDoQResponseID(r.resp, orgQid); err != nil {
+			_ = ote.conn.CloseWithError(quic.ApplicationErrorCode(dnsutils.DoQProtocolError), err.Error())
+			if r.resp != nil {
+				pool.ReleaseBuf(r.resp)
+			}
+			return nil, err
+		}
+		stream.CancelRead(quic.StreamErrorCode(dnsutils.DoQNoError))
+		return r.resp, nil
 	}
 }
 
 func (ote *quicReservedExchanger) WithdrawReserved() {
 	s := ote.stream
-	s.CancelRead(_DOQ_REQUEST_CANCELLED)
-	s.CancelWrite(_DOQ_REQUEST_CANCELLED)
+	s.CancelRead(quic.StreamErrorCode(dnsutils.DoQRequestCancelled))
+	s.CancelWrite(quic.StreamErrorCode(dnsutils.DoQRequestCancelled))
+}
+
+func applyDoQResponseID(payload *[]byte, orgQid uint16) error {
+	if payload == nil || len(*payload) < dnsutils.DnsHeaderLen {
+		return dnsutils.ErrPayloadTooSmall
+	}
+	if binary.BigEndian.Uint16(*payload) != 0 {
+		return errDoQNonZeroMessageID
+	}
+	binary.BigEndian.PutUint16(*payload, orgQid)
+	return nil
 }
