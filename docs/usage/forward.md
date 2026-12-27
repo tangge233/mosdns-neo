@@ -61,7 +61,7 @@
 | `insecure_skip_verify` | DoT/DoH/DoQ 跳过 TLS 证书校验。 |
 | `max_conns` | 已废弃，无效果。 |
 
-Bootstrap 说明：当上游 host 是域名时生效；解析结果按 TTL 更新（最短刷新间隔 5 分钟，失败 2 秒后重试，TTL 上限 3600 秒）。刷新失败超过宽限窗口后旧地址会失效并拒绝继续使用。DoH/DoQ 的 SNI/Host 仍使用 `addr` 中的域名。
+Bootstrap 说明：当上游 host 是域名时生效；解析结果按 TTL 更新（最短刷新间隔 5 分钟，失败 2 秒后重试，TTL 上限 3600 秒）。旧地址过期后会等待正在进行的刷新结果，刷新失败或超过宽限窗口则拒绝继续使用。DoH/DoQ 的 SNI/Host 仍使用 `addr` 中的域名。
 
 DoH3 与 DoQ 客户端均使用标准 1-RTT 握手，不启用 0-RTT。DoQ 查询按 RFC 9250 使用 2 字节长度前缀并将消息 ID 置 0；若服务端返回非 0 消息 ID，会以 `DOQ_PROTOCOL_ERROR` 关闭连接。
 

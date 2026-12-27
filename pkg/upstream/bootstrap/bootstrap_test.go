@@ -2,7 +2,10 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"net"
+	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,4 +162,93 @@ func errorsIs(err, target error) bool {
 		err = u.Unwrap()
 	}
 	return false
+}
+
+func TestGetAddrPortStrRefreshesExpiredAddress(t *testing.T) {
+	var calls atomic.Int32
+	resolver := func(ctx context.Context, fqdn string, qt uint16) (netip.Addr, uint32, error) {
+		calls.Add(1)
+		return netip.MustParseAddr("192.0.2.2"), 300, nil
+	}
+	bs, err := NewWithResolver("bootstrap.example", 853, 4, resolver, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs.m.Lock()
+	bs.addrStr = "192.0.2.1:853"
+	bs.addrExpire = time.Now().Add(-time.Second)
+	bs.nextUpdate = time.Now().Add(-time.Second)
+	bs.m.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := bs.GetAddrPortStr(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "192.0.2.2:853" {
+		t.Fatalf("addr = %q, want refreshed address", got)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("resolver calls = %d, want 1", n)
+	}
+}
+
+func TestGetAddrPortStrReturnsExpiredWhenRefreshFails(t *testing.T) {
+	resolveErr := errors.New("resolve failed")
+	var calls atomic.Int32
+	resolver := func(ctx context.Context, fqdn string, qt uint16) (netip.Addr, uint32, error) {
+		calls.Add(1)
+		return netip.Addr{}, 0, resolveErr
+	}
+	bs, err := NewWithResolver("bootstrap.example", 853, 4, resolver, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs.m.Lock()
+	bs.addrStr = "192.0.2.1:853"
+	bs.addrExpire = time.Now().Add(-time.Second)
+	bs.nextUpdate = time.Now().Add(-time.Second)
+	bs.m.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := bs.GetAddrPortStr(ctx); !errors.Is(err, errAddrExpired) {
+		t.Fatalf("err = %v, want bootstrap address expired", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("resolver calls = %d, want 1", n)
+	}
+}
+
+func TestGetAddrPortStrInitialFailureReturnsError(t *testing.T) {
+	resolveErr := errors.New("resolve failed")
+	var calls atomic.Int32
+	resolver := func(ctx context.Context, fqdn string, qt uint16) (netip.Addr, uint32, error) {
+		if calls.Add(1) == 1 {
+			return netip.Addr{}, 0, resolveErr
+		}
+		return netip.MustParseAddr("192.0.2.3"), 300, nil
+	}
+	bs, err := NewWithResolver("bootstrap.example", 853, 4, resolver, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := bs.GetAddrPortStr(ctx); !errors.Is(err, resolveErr) {
+		t.Fatalf("err = %v, want resolver error", err)
+	}
+
+	bs.m.Lock()
+	bs.nextUpdate = time.Now().Add(-time.Second)
+	bs.m.Unlock()
+	got, err := bs.GetAddrPortStr(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "192.0.2.3:853" {
+		t.Fatalf("addr = %q, want refreshed address", got)
+	}
 }

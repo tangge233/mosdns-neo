@@ -29,7 +29,6 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -51,6 +50,8 @@ const (
 var (
 	errNoAddrInResp = errors.New("resp does not have ip address")
 	errInvalidResp  = errors.New("invalid bootstrap response")
+	errAddrExpired  = errors.New("bootstrap address expired")
+	errAddrNotReady = errors.New("bootstrap address is not ready")
 )
 
 // Resolver resolves fqdn for the given DNS query type.
@@ -76,8 +77,6 @@ func New(
 	}
 	sp.qt = qt
 	sp.logger = logger
-
-	sp.readyNotify = make(chan struct{})
 	return sp, nil
 }
 
@@ -103,7 +102,6 @@ func NewWithResolver(
 	sp.qt = qt
 	sp.resolver = resolver
 	sp.logger = logger
-	sp.readyNotify = make(chan struct{})
 	return sp, nil
 }
 
@@ -115,50 +113,69 @@ type Bootstrap struct {
 	qt        uint16      // dns.TypeA or dns.TypeAAAA
 	logger    *zap.Logger // not nil
 
-	updating atomic.Bool
-
-	readyNotify chan struct{}
-	m           sync.Mutex
-	nextUpdate  time.Time
-	addrExpire  time.Time
-	ready       bool
-	addrStr     string
+	m          sync.Mutex
+	updating   bool
+	updateDone chan struct{}
+	nextUpdate time.Time
+	addrExpire time.Time
+	addrStr    string
+	lastErr    error
 }
 
 func (sp *Bootstrap) GetAddrPortStr(ctx context.Context) (string, error) {
-	sp.tryUpdate()
+	for {
+		sp.tryUpdate()
 
-	select {
-	case <-ctx.Done():
-		return "", context.Cause(ctx)
-	case <-sp.readyNotify:
-	}
+		sp.m.Lock()
+		addr := sp.addrStr
+		expire := sp.addrExpire
+		updating := sp.updating
+		done := sp.updateDone
+		lastErr := sp.lastErr
+		sp.m.Unlock()
 
-	sp.m.Lock()
-	addr := sp.addrStr
-	expire := sp.addrExpire
-	sp.m.Unlock()
-	if addr == "" || (!expire.IsZero() && time.Now().After(expire)) {
-		return "", fmt.Errorf("bootstrap address expired")
+		if addr != "" && (expire.IsZero() || !time.Now().After(expire)) {
+			return addr, nil
+		}
+
+		if updating {
+			select {
+			case <-ctx.Done():
+				return "", context.Cause(ctx)
+			case <-done:
+			}
+			continue
+		}
+
+		if addr == "" {
+			if lastErr != nil {
+				return "", lastErr
+			}
+			return "", errAddrNotReady
+		}
+		return "", errAddrExpired
 	}
-	return addr, nil
 }
 
 func (sp *Bootstrap) tryUpdate() {
-	if !sp.updating.CompareAndSwap(false, true) {
-		return
-	}
-
 	sp.m.Lock()
-	due := time.Now().After(sp.nextUpdate)
-	sp.m.Unlock()
-	if !due {
-		sp.updating.Store(false)
+	if sp.updating || time.Now().Before(sp.nextUpdate) {
+		sp.m.Unlock()
 		return
 	}
+	sp.updating = true
+	done := make(chan struct{})
+	sp.updateDone = done
+	sp.m.Unlock()
 
 	go func() {
-		defer sp.updating.Store(false)
+		defer func() {
+			sp.m.Lock()
+			sp.updating = false
+			close(done)
+			sp.m.Unlock()
+		}()
+
 		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 		defer cancel()
 		start := time.Now()
@@ -167,6 +184,7 @@ func (sp *Bootstrap) tryUpdate() {
 		if err != nil {
 			sp.m.Lock()
 			sp.nextUpdate = now.Add(retryInterval)
+			sp.lastErr = err
 			sp.m.Unlock()
 			sp.logger.Check(zap.WarnLevel, "failed to update bootstrap addr").Write(
 				zap.String("fqdn", sp.fqdn),
@@ -205,10 +223,7 @@ func (sp *Bootstrap) updateAddr(ctx context.Context) (netip.Addr, uint32, error)
 	sp.addrStr = addrPort
 	// Keep a refresh grace window before rejecting the cached address.
 	sp.addrExpire = time.Now().Add(validity + minimumUpdateInterval)
-	if !sp.ready {
-		sp.ready = true
-		close(sp.readyNotify)
-	}
+	sp.lastErr = nil
 	sp.m.Unlock()
 	return addr, ttl, nil
 }
