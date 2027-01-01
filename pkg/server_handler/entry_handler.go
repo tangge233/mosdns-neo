@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	defaultQueryTimeout = time.Second * 5
+	defaultQueryTimeout = time.Second * 10
 )
 
 var (

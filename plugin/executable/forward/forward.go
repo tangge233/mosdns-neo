@@ -62,7 +62,7 @@ const (
 	defaultLearningRate       = 0.2
 	defaultConcurrentWhenLow  = 1
 	defaultLowWeightRatio     = 0.5
-	queryTimeout              = time.Second * 5
+	defaultQueryTimeout       = time.Second * 10
 )
 
 // AlgorithmArgs holds parameters for the selected algorithm. Fields that do not
@@ -112,7 +112,12 @@ type UpstreamConfig struct {
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	f, err := NewForward(args.(*Args), Opts{Logger: bp.L(), MetricsTag: bp.Tag(), Manager: bp.M()})
+	f, err := NewForward(args.(*Args), Opts{
+		Logger:       bp.L(),
+		MetricsTag:   bp.Tag(),
+		Manager:      bp.M(),
+		QueryTimeout: bp.M().QueryTimeout(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +134,7 @@ var _ sequence.QuickConfigurableExec = (*Forward)(nil)
 type Forward struct {
 	args         *Args
 	selection    selectionConfig
+	queryTimeout time.Duration
 	rnd          func() float64 // nil means rand.Float64; overridable for deterministic tests.
 	logger       *zap.Logger
 	us           []*upstreamWrapper
@@ -144,9 +150,10 @@ type selectionConfig struct {
 }
 
 type Opts struct {
-	Logger     *zap.Logger
-	MetricsTag string
-	Manager    *coremain.MosdnsNeo
+	Logger       *zap.Logger
+	MetricsTag   string
+	Manager      *coremain.MosdnsNeo
+	QueryTimeout time.Duration
 }
 
 // normalizeSelection resolves the effective selection configuration. Fields in
@@ -223,10 +230,15 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 	if err != nil {
 		return nil, err
 	}
+	queryTimeout := opt.QueryTimeout
+	if queryTimeout <= 0 {
+		queryTimeout = defaultQueryTimeout
+	}
 
 	f := &Forward{
 		args:         args,
 		selection:    selection,
+		queryTimeout: queryTimeout,
 		logger:       opt.Logger,
 		tag2Upstream: make(map[string]*upstreamWrapper),
 	}
@@ -398,6 +410,13 @@ func (f *Forward) QuickConfigureExec(args string) (any, error) {
 	return execFunc, nil
 }
 
+func (f *Forward) timeout() time.Duration {
+	if f.queryTimeout <= 0 {
+		return defaultQueryTimeout
+	}
+	return f.queryTimeout
+}
+
 func (f *Forward) Close() error {
 	for _, u := range f.us {
 		_ = u.Close()
@@ -436,7 +455,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		uqid:         uqid,
 		payload:      queryPayload,
 		resCh:        make(chan attemptResult, len(us)),
-		waitDeadline: time.Now().Add(queryTimeout),
+		waitDeadline: time.Now().Add(f.timeout()),
 	}
 	defer func() {
 		cancelExchange()

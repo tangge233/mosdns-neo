@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/pkg/upstream"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 )
 
 type testUpstream struct {
@@ -59,6 +61,62 @@ func newTestForward(us ...upstream.Upstream) *Forward {
 		f.us = append(f.us, uw)
 	}
 	return f
+}
+
+func TestForwardQueryTimeoutCancelsSlowUpstream(t *testing.T) {
+	canceled := make(chan struct{})
+	slow := &testUpstream{exchange: func(ctx context.Context, _ []byte) (*[]byte, error) {
+		<-ctx.Done()
+		close(canceled)
+		return nil, ctx.Err()
+	}}
+	f := newTestForward(slow)
+	f.queryTimeout = 40 * time.Millisecond
+
+	q := new(dns.Msg)
+	q.SetQuestion("example.org.", dns.TypeA)
+	qCtx := query_context.NewContext(q)
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.exchange(context.Background(), qCtx, f.us)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error when upstream exceeds queryTimeout")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("exchange did not honor queryTimeout")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("upstream context was not canceled")
+	}
+}
+
+func TestForwardQueryTimeoutRateLimitDeadline(t *testing.T) {
+	q := new(dns.Msg)
+	q.SetQuestion("example.org.", dns.TypeA)
+	qCtx := query_context.NewContext(q)
+	f := newTestForward(&testUpstream{exchange: echoReply(nil)})
+	f.queryTimeout = 30 * time.Millisecond
+	f.us[0].limiter = rate.NewLimiter(0, 0)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.exchange(context.Background(), qCtx, f.us)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), errAllUpstreamsRateLimited) {
+			t.Fatalf("error = %v, want %q", err, errAllUpstreamsRateLimited)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("exchange waited past queryTimeout while rate limited")
+	}
 }
 
 func TestValidateResponse(t *testing.T) {

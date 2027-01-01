@@ -36,8 +36,9 @@ func NewHandler(bp *coremain.BP, entry string) (server.Handler, error) {
 	}
 
 	handlerOpts := server_handler.EntryHandlerOpts{
-		Logger: bp.L(),
-		Entry:  exec,
+		Logger:       bp.L(),
+		Entry:        exec,
+		QueryTimeout: bp.M().QueryTimeout(),
 	}
 	return server_handler.NewEntryHandler(handlerOpts), nil
 }

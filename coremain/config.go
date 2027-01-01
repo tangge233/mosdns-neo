@@ -21,6 +21,7 @@ package coremain
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/tangge233/mosdns-neo/mlog"
 )
@@ -28,6 +29,14 @@ import (
 // DefaultMaxJumpDepth is the default limit for nested sequence jump/goto calls
 // within one top-level execution.
 const DefaultMaxJumpDepth = 64
+
+// DefaultQueryTimeout is the default timeout in seconds for one base query
+// cycle (server handler, forward exchange and cache lazy refresh).
+const DefaultQueryTimeout = 10
+
+// maxQueryTimeout bounds the configurable query timeout in seconds so a
+// misconfiguration cannot pin goroutines and connections indefinitely.
+const maxQueryTimeout = 300
 
 type Config struct {
 	Log     mlog.LogConfig `yaml:"log"`
@@ -38,6 +47,20 @@ type Config struct {
 	// MaxJumpDepth limits nested jump/goto calls across sequence chains for
 	// one top-level execution. Zero uses DefaultMaxJumpDepth.
 	MaxJumpDepth int `yaml:"max_jump_depth"`
+
+	// QueryTimeout limits one base query cycle in seconds. Zero uses
+	// DefaultQueryTimeout.
+	QueryTimeout int `yaml:"query_timeout"`
+}
+
+func resolveQueryTimeout(v int) (time.Duration, error) {
+	if v < 0 || v > maxQueryTimeout {
+		return 0, fmt.Errorf("invalid query_timeout %d: must be in [0, %d]", v, maxQueryTimeout)
+	}
+	if v == 0 {
+		v = DefaultQueryTimeout
+	}
+	return time.Duration(v) * time.Second, nil
 }
 
 func resolveMaxJumpDepth(v int) (int, error) {

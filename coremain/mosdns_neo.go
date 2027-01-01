@@ -48,11 +48,16 @@ type MosdnsNeo struct {
 	metricsReg   *prometheus.Registry
 	sc           *safe_close.SafeClose
 	maxJumpDepth int
+	queryTimeout time.Duration
 }
 
 // NewMosdnsNeo initializes a mosdns-neo instance and its plugins.
 func NewMosdnsNeo(cfg *Config) (*MosdnsNeo, error) {
 	maxJumpDepth, err := resolveMaxJumpDepth(cfg.MaxJumpDepth)
+	if err != nil {
+		return nil, err
+	}
+	queryTimeout, err := resolveQueryTimeout(cfg.QueryTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +75,7 @@ func NewMosdnsNeo(cfg *Config) (*MosdnsNeo, error) {
 		metricsReg:   newMetricsReg(),
 		sc:           safe_close.NewSafeClose(),
 		maxJumpDepth: maxJumpDepth,
+		queryTimeout: queryTimeout,
 	}
 	// This must be called after m.httpMux and m.metricsReg been set.
 	m.initHttpMux()
@@ -159,6 +165,7 @@ func NewTestMosdnsNeoWithPlugins(p map[string]any) *MosdnsNeo {
 		metricsReg:   newMetricsReg(),
 		sc:           safe_close.NewSafeClose(),
 		maxJumpDepth: DefaultMaxJumpDepth,
+		queryTimeout: DefaultQueryTimeout * time.Second,
 	}
 }
 
@@ -169,6 +176,14 @@ func (m *MosdnsNeo) MaxJumpDepth() int {
 		return DefaultMaxJumpDepth
 	}
 	return m.maxJumpDepth
+}
+
+// QueryTimeout returns the configured timeout for one base query cycle.
+func (m *MosdnsNeo) QueryTimeout() time.Duration {
+	if m == nil || m.queryTimeout <= 0 {
+		return DefaultQueryTimeout * time.Second
+	}
+	return m.queryTimeout
 }
 
 func (m *MosdnsNeo) GetSafeClose() *safe_close.SafeClose {

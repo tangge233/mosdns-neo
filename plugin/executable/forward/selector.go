@@ -171,7 +171,7 @@ func (st *exchangeState) launch(u *upstreamWrapper) {
 		defer pool.ReleaseBuf(qc)
 
 		start := time.Now()
-		upstreamCtx, cancel := context.WithTimeout(st.ctx, queryTimeout)
+		upstreamCtx, cancel := context.WithTimeout(st.ctx, st.f.timeout())
 		defer cancel()
 
 		var r *dns.Msg

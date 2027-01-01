@@ -7,9 +7,11 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/tangge233/mosdns-neo/coremain"
+	"github.com/tangge233/mosdns-neo/mlog"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/pkg/utils"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
@@ -489,6 +491,58 @@ func TestNormalizeSelectionConfig(t *testing.T) {
 			t.Fatal("expected nil limiter when qps is 0")
 		}
 	})
+}
+
+func TestForwardInitUsesConfiguredQueryTimeout(t *testing.T) {
+	m, err := coremain.NewMosdnsNeo(&coremain.Config{
+		Log:          mlog.LogConfig{Level: "error"},
+		QueryTimeout: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		m.GetSafeClose().SendCloseSignal(nil)
+		_ = m.GetSafeClose().WaitClosed()
+	}()
+
+	p, err := Init(coremain.NewBP("fwd", m), &Args{
+		Upstreams: []UpstreamConfig{{Tag: "u", Addr: "tls://example.invalid"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := p.(*Forward)
+	defer f.Close()
+	if got := f.timeout(); got != 2*time.Second {
+		t.Fatalf("Init timeout() = %v, want 2s", got)
+	}
+}
+
+func TestForwardQueryTimeout(t *testing.T) {
+	tests := []struct {
+		name string
+		opt  time.Duration
+		want time.Duration
+	}{
+		{"default", 0, defaultQueryTimeout},
+		{"configured", 20 * time.Second, 20 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, err := NewForward(&Args{Upstreams: []UpstreamConfig{{Addr: "tls://example.com"}}}, Opts{
+				Logger:       zap.NewNop(),
+				QueryTimeout: tt.opt,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if got := f.timeout(); got != tt.want {
+				t.Fatalf("timeout() = %v, want %v", got, tt.want)
+			}
+		})
+	}
 }
 
 func TestForwardConfigDecode(t *testing.T) {

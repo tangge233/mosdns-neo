@@ -25,6 +25,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
@@ -111,6 +112,69 @@ var (
 	testUDPPacker = server.PayloadPacker{Msg: pool.PackBuffer, Wire: pool.CopyBuffer}
 	testTCPPacker = server.PayloadPacker{Msg: pool.PackTCPBuffer, Wire: pool.PackTCPRawBuffer}
 )
+
+func TestEntryHandlerQueryTimeout(t *testing.T) {
+	t.Run("custom deadline cancels entry", func(t *testing.T) {
+		const timeout = 40 * time.Millisecond
+		entryErr := make(chan error, 1)
+		h := NewEntryHandler(EntryHandlerOpts{
+			QueryTimeout: timeout,
+			Entry: sequence.ExecutableFunc(func(ctx context.Context, _ *query_context.Context) error {
+				<-ctx.Done()
+				entryErr <- ctx.Err()
+				return ctx.Err()
+			}),
+		})
+		payload := h.Handle(context.Background(), newTestQuery(0), server.QueryMeta{FromUDP: true}, testUDPPacker)
+		if payload == nil {
+			t.Fatal("Handle returned nil")
+		}
+		defer pool.ReleaseBuf(payload)
+		m := new(dns.Msg)
+		if err := m.Unpack(*payload); err != nil {
+			t.Fatal(err)
+		}
+		if m.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("rcode = %d, want SERVFAIL", m.Rcode)
+		}
+		select {
+		case err := <-entryErr:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("entry error = %v, want DeadlineExceeded", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("entry was not canceled by query timeout")
+		}
+	})
+
+	t.Run("default deadline is doubled", func(t *testing.T) {
+		deadline := make(chan time.Duration, 1)
+		h := NewEntryHandler(EntryHandlerOpts{
+			Entry: sequence.ExecutableFunc(func(ctx context.Context, _ *query_context.Context) error {
+				dl, ok := ctx.Deadline()
+				if !ok {
+					deadline <- 0
+					return nil
+				}
+				deadline <- time.Until(dl)
+				return nil
+			}),
+		})
+		payload := h.Handle(context.Background(), newTestQuery(0), server.QueryMeta{FromUDP: true}, testUDPPacker)
+		if payload == nil {
+			t.Fatal("Handle returned nil")
+		}
+		defer pool.ReleaseBuf(payload)
+		select {
+		case d := <-deadline:
+			if d < 9*time.Second || d > 10*time.Second {
+				t.Fatalf("default deadline in %v, want ~10s", d)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("entry did not observe deadline")
+		}
+	})
+}
 
 func TestEntryHandlerEDNSVersionAndCDBit(t *testing.T) {
 	t.Run("unsupported_edns_version_returns_badvers", func(t *testing.T) {
