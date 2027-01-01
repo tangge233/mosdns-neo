@@ -59,4 +59,18 @@
 | `GET /plugins/<tag>/dump` | 下载当前缓存 dump 文件，类型为 `application/octet-stream`。 |
 | `POST /plugins/<tag>/load_dump` | 上传 dump 文件并载入缓存。请求体上限 128 MiB。解压后数据上限为 512 MiB，最多 1,048,576 条；校验失败时不会部分载入。 |
 
-**指标**：`mosdns_neo_cache_query_total`、`mosdns_neo_cache_hit_total`、`mosdns_neo_cache_lazy_hit_total`、`mosdns_neo_cache_lazy_update_total`、`mosdns_neo_cache_lazy_update_err_total`、`mosdns_neo_cache_lazy_update_exhausted_total`、`mosdns_neo_cache_lazy_update_skipped_total`、`mosdns_neo_cache_size_current`。标签为 `tag`。`lazy_update_skipped_total` 计数因限速、冷却或并发上限而未启动的后台刷新，`lazy_update_exhausted_total` 计数因达到 `lazy_max_retry` 而被过期的缓存槽，可用于观察后台刷新是否被抑制。
+**指标**：均带 `tag` 标签。
+
+| 指标 | 类型 | 额外标签 | 说明 |
+| --- | --- | --- | --- |
+| `mosdns_neo_cache_query_total` | Counter | — | 进入缓存插件的查询总数 |
+| `mosdns_neo_cache_hit_total` | Counter | — | 命中总数（包含 lazy hit） |
+| `mosdns_neo_cache_lazy_hit_total` | Counter | — | 命中过期但仍在 `lazy_cache_ttl` 保留期内的条目数 |
+| `mosdns_neo_cache_size_current` | Gauge | — | 当前缓存条目数 |
+| `mosdns_neo_cache_lazy_update_total` | Counter | — | 启动的后台刷新总数 |
+| `mosdns_neo_cache_lazy_update_err_total` | Counter | — | 失败的后台刷新总数 |
+| `mosdns_neo_cache_lazy_update_exhausted_total` | Counter | — | 因达到 `lazy_max_retry` 而被过期的缓存槽数量 |
+| `mosdns_neo_cache_lazy_update_skipped_total` | Counter | `reason` | 未启动的后台刷新；`reason` 为 `disabled`、`cooldown`、`inflight`（同键已有刷新）、`concurrency`（达到并发上限）、`rate_limit`（限速）或 `closing` |
+| `mosdns_neo_cache_lazy_update_inflight` | Gauge | — | 当前正在执行的后台刷新数量 |
+
+> 与旧版相比：`lazy_update_skipped_total` 新增 `reason` 标签；新增 `lazy_update_inflight`。

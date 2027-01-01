@@ -110,4 +110,19 @@ exec: "$forward_main ali cloudflare"                 # 选用已有 forward 的�
 exec: "$forward_main"                                # 使用全部上游
 ```
 
-**指标**，仅对 `tag` 非空的上游注册：`mosdns_neo_forward_query_total`、`mosdns_neo_forward_err_total`、`mosdns_neo_forward_thread`、`mosdns_neo_forward_response_latency_millisecond`、`mosdns_neo_forward_conn_opened_total`、`mosdns_neo_forward_conn_closed_total`。标签为 `tag`（forward 插件 tag）与 `upstream`（上游 tag）。
+**指标**：所有指标带 `tag`（forward 插件 tag）与 `upstream`（上游 tag）标签；插件级指标仅带 `tag`。带 `source` 的指标取值固定为 `foreground`、`lazy`（缓存后台刷新）或 `bootstrap`（`bootstrap_exec` 解析）。
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `mosdns_neo_forward_requests_total` | Counter | `tag`、`source` | 进入 `forward` 的转发次数（按来源拆分，可结合上游 `query_total` 观察放大系数） |
+| `mosdns_neo_forward_rate_limited_total` | Counter | `tag`、`source` | 因所有上游令牌桶耗尽且等待超过截止时间而失败的次数 |
+| `mosdns_neo_forward_query_total` | Counter | `tag`、`upstream`、`source` | 单个上游收到的尝试次数 |
+| `mosdns_neo_forward_err_total` | Counter | `tag`、`upstream`、`source`、`reason` | 失败的尝试次数；`reason` 为 `timeout`、`caller_timeout`（调用方截止时间耗尽）、`canceled`、`invalid_response`（解包或响应校验失败）或 `transport` |
+| `mosdns_neo_forward_response_latency_millisecond` | Histogram | `tag`、`upstream`、`source`、`outcome` | 每次尝试的耗时（毫秒），`outcome` 为 `ok` 或 `error`；分桶覆盖 1ms~15s |
+| `mosdns_neo_forward_thread` | Gauge | `tag`、`upstream` | 当前正在处理的上游请求数 |
+| `mosdns_neo_forward_hedge_total` | Counter | `tag`、`upstream` | 加权选择触发对冲（`concurrent_when_low`）时额外发起的尝试次数 |
+| `mosdns_neo_forward_upstream_rtt_millisecond` | Gauge | `tag`、`upstream` | 加权选择使用的成功 RTT EWMA（毫秒），`0` 表示尚无样本 |
+| `mosdns_neo_forward_upstream_success_rate` | Gauge | `tag`、`upstream` | 加权选择使用的成功率 EWMA，`0` 表示尚无样本 |
+| `mosdns_neo_forward_conn_opened_total`、`mosdns_neo_forward_conn_closed_total` | Counter | `tag`、`upstream` | 连接打开/关闭次数（QUIC 与 DoH3 不计入） |
+
+> 与旧版相比：`query_total`、`err_total`、`response_latency_millisecond` 改为带 `source` 的标签向量，`err_total` 增加 `reason` 且包含响应校验失败与调用方取消，`response_latency_millisecond` 改为记录所有尝试并用 `outcome` 区分成功/失败，同时扩展分桶上限至 15000ms。

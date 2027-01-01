@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -54,6 +53,7 @@ func newTestForward(us ...upstream.Upstream) *Forward {
 		logger:       zap.NewNop(),
 		tag2Upstream: make(map[string]*upstreamWrapper),
 	}
+	f.initMetrics()
 	for i, u := range us {
 		cfg := UpstreamConfig{Tag: fmt.Sprintf("u%d", i), Addr: fmt.Sprintf("udp://127.0.0.1:%d", i)}
 		uw := newWrapper(cfg, "test")
@@ -111,8 +111,8 @@ func TestForwardQueryTimeoutRateLimitDeadline(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), errAllUpstreamsRateLimited) {
-			t.Fatalf("error = %v, want %q", err, errAllUpstreamsRateLimited)
+		if !errors.Is(err, errAllUpstreamsRateLimited) {
+			t.Fatalf("error = %v, want %v", err, errAllUpstreamsRateLimited)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("exchange waited past queryTimeout while rate limited")

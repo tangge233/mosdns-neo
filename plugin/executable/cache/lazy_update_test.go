@@ -202,6 +202,135 @@ func TestLazyFailureStateTTLCap(t *testing.T) {
 	}
 }
 
+func gatherMetricValue(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			got := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				got[lp.GetName()] = lp.GetValue()
+			}
+			matched := true
+			for k, v := range labels {
+				if got[k] != v {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			if m.GetCounter() != nil {
+				return m.GetCounter().GetValue()
+			}
+			if m.GetGauge() != nil {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	t.Fatalf("metric %s with labels %v not found", name, labels)
+	return 0
+}
+
+func newRegisteredCache(t *testing.T, args *Args) (*Cache, *prometheus.Registry) {
+	t.Helper()
+	c := mustNewCache(t, args)
+	reg := prometheus.NewRegistry()
+	if err := c.RegMetricsTo(prometheus.WrapRegistererWithPrefix("mosdns_neo_cache_", reg)); err != nil {
+		t.Fatal(err)
+	}
+	return c, reg
+}
+
+func TestLazyUpdateSkipReasonsAndInflight(t *testing.T) {
+	const skippedMetric = "mosdns_neo_cache_lazy_update_skipped_total"
+	t.Run("disabled", func(t *testing.T) {
+		c, reg := newRegisteredCache(t, &Args{Size: 1024, LazyCacheTTL: 60, LazyUpdateQPS: ptrFloat(0)})
+		if c.doLazyUpdate([]byte("k"), newCacheTestContext(false, "", ""), sequence.NewChainWalker(nil, nil)) {
+			t.Fatal("lazy update started while disabled")
+		}
+		if got := gatherMetricValue(t, reg, skippedMetric, map[string]string{"reason": "disabled"}); got != 1 {
+			t.Fatalf("skipped{disabled} = %v, want 1", got)
+		}
+	})
+
+	t.Run("cooldown", func(t *testing.T) {
+		c, reg := newRegisteredCache(t, &Args{Size: 1024, LazyCacheTTL: 60, LazyUpdateQPS: ptrFloat(1000)})
+		now := time.Now()
+		c.lazyCooldown.Store(lazyKey("k"), lazyFailureState{attempts: 1, cooldownUntil: now.Add(time.Minute).UnixNano()}, now.Add(time.Minute))
+		if c.doLazyUpdate([]byte("k"), newCacheTestContext(false, "", ""), sequence.NewChainWalker(nil, nil)) {
+			t.Fatal("lazy update started during cooldown")
+		}
+		if got := gatherMetricValue(t, reg, skippedMetric, map[string]string{"reason": "cooldown"}); got != 1 {
+			t.Fatalf("skipped{cooldown} = %v, want 1", got)
+		}
+	})
+
+	t.Run("rate_limit", func(t *testing.T) {
+		c, reg := newRegisteredCache(t, &Args{Size: 1024, LazyCacheTTL: 60, LazyUpdateQPS: ptrFloat(1000)})
+		c.lazyLimiter = rate.NewLimiter(0, 0)
+		if c.doLazyUpdate([]byte("k"), newCacheTestContext(false, "", ""), sequence.NewChainWalker(nil, nil)) {
+			t.Fatal("lazy update started while rate limited")
+		}
+		if got := gatherMetricValue(t, reg, skippedMetric, map[string]string{"reason": "rate_limit"}); got != 1 {
+			t.Fatalf("skipped{rate_limit} = %v, want 1", got)
+		}
+	})
+
+	t.Run("inflight and concurrency", func(t *testing.T) {
+		c, reg := newRegisteredCache(t, &Args{
+			Size:                 1024,
+			LazyCacheTTL:         60,
+			LazyUpdateQPS:        ptrFloat(1000),
+			LazyUpdateConcurrent: 2,
+		})
+		t.Cleanup(c.abort)
+		started := make(chan struct{}, 2)
+		walker := sequence.NewChainWalker([]*sequence.ChainNode{{
+			E: sequence.ExecutableFunc(func(ctx context.Context, _ *query_context.Context) error {
+				started <- struct{}{}
+				<-ctx.Done()
+				return ctx.Err()
+			}),
+		}}, nil)
+		qCtx := newCacheTestContext(false, "", "")
+		if !c.doLazyUpdate([]byte("a"), qCtx, walker) {
+			t.Fatal("first lazy update rejected")
+		}
+		<-started
+		if c.doLazyUpdate([]byte("a"), qCtx, walker) {
+			t.Fatal("duplicate inflight lazy update accepted")
+		}
+		if !c.doLazyUpdate([]byte("b"), qCtx, walker) {
+			t.Fatal("second lazy update rejected")
+		}
+		<-started
+		if c.doLazyUpdate([]byte("c"), qCtx, walker) {
+			t.Fatal("lazy update beyond concurrency cap accepted")
+		}
+		if got := gatherMetricValue(t, reg, skippedMetric, map[string]string{"reason": "inflight"}); got != 1 {
+			t.Fatalf("skipped{inflight} = %v, want 1", got)
+		}
+		if got := gatherMetricValue(t, reg, skippedMetric, map[string]string{"reason": "concurrency"}); got != 1 {
+			t.Fatalf("skipped{concurrency} = %v, want 1", got)
+		}
+		if got := gatherMetricValue(t, reg, "mosdns_neo_cache_lazy_update_inflight", nil); got != 2 {
+			t.Fatalf("lazy_update_inflight = %v, want 2", got)
+		}
+		c.abort()
+		if got := gatherMetricValue(t, reg, "mosdns_neo_cache_lazy_update_inflight", nil); got != 0 {
+			t.Fatalf("lazy_update_inflight after abort = %v, want 0", got)
+		}
+	})
+}
+
 func TestCacheInitMetricsAndAbort(t *testing.T) {
 	m, err := coremain.NewMosdnsNeo(&coremain.Config{Log: mlog.LogConfig{Level: "error"}, QueryTimeout: 3})
 	if err != nil {
@@ -246,7 +375,7 @@ func TestCacheInitMetricsAndAbort(t *testing.T) {
 		"mosdns_neo_cache_lazy_update_total":           true,
 		"mosdns_neo_cache_lazy_update_err_total":       true,
 		"mosdns_neo_cache_lazy_update_exhausted_total": true,
-		"mosdns_neo_cache_lazy_update_skipped_total":   true,
+		"mosdns_neo_cache_lazy_update_inflight":        true,
 		"mosdns_neo_cache_size_current":                true,
 	}
 	for _, f := range families {

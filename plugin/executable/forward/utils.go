@@ -27,19 +27,26 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
+	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/pkg/upstream"
 	"golang.org/x/time/rate"
 )
+
+// latencyBuckets covers both fast upstreams and the default 10s query budget.
+var latencyBuckets = []float64{1, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000}
 
 type upstreamWrapper struct {
 	u               upstream.Upstream
 	cfg             UpstreamConfig
 	limiter         *rate.Limiter // nil = unlimited
 	stats           *upstreamStats
-	queryTotal      prometheus.Counter
-	errTotal        prometheus.Counter
+	queryTotal      *prometheus.CounterVec
+	errTotal        *prometheus.CounterVec
 	thread          prometheus.Gauge
-	responseLatency prometheus.Histogram
+	responseLatency *prometheus.HistogramVec
+	hedgeTotal      prometheus.Counter
+	rttGauge        prometheus.GaugeFunc
+	successGauge    prometheus.GaugeFunc
 
 	connOpened prometheus.Counter
 	connClosed prometheus.Counter
@@ -58,28 +65,33 @@ func (uw *upstreamWrapper) OnEvent(typ upstream.Event) {
 // Note: upstreamWrapper.u still needs to be set.
 func newWrapper(cfg UpstreamConfig, pluginTag string) *upstreamWrapper {
 	lb := map[string]string{"upstream": cfg.Tag, "tag": pluginTag}
-	return &upstreamWrapper{
+	uw := &upstreamWrapper{
 		cfg:   cfg,
 		stats: new(upstreamStats),
-		queryTotal: prometheus.NewCounter(prometheus.CounterOpts{
+		queryTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "query_total",
-			Help:        "The total number of queries processed by this upstream",
+			Help:        "The total number of attempts processed by this upstream by source",
 			ConstLabels: lb,
-		}),
-		errTotal: prometheus.NewCounter(prometheus.CounterOpts{
+		}, []string{"source"}),
+		errTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "err_total",
-			Help:        "The total number of queries failed",
+			Help:        "The total number of failed attempts by source and reason",
 			ConstLabels: lb,
-		}),
+		}, []string{"source", "reason"}),
 		thread: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name:        "thread",
 			Help:        "The number of threads (queries) that are currently being processed",
 			ConstLabels: lb,
 		}),
-		responseLatency: prometheus.NewHistogram(prometheus.HistogramOpts{
+		responseLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:        "response_latency_millisecond",
-			Help:        "The response latency in millisecond",
-			Buckets:     []float64{1, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000},
+			Help:        "The attempt latency in millisecond by source and outcome",
+			Buckets:     latencyBuckets,
+			ConstLabels: lb,
+		}, []string{"source", "outcome"}),
+		hedgeTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "hedge_total",
+			Help:        "The total number of extra hedge attempts launched by weighted selection",
 			ConstLabels: lb,
 		}),
 
@@ -94,6 +106,25 @@ func newWrapper(cfg UpstreamConfig, pluginTag string) *upstreamWrapper {
 			ConstLabels: lb,
 		}),
 	}
+	uw.rttGauge = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name:        "upstream_rtt_millisecond",
+		Help:        "The EWMA success RTT used by weighted selection in millisecond, 0 means no sample yet",
+		ConstLabels: lb,
+	}, func() float64 {
+		return float64(uw.stats.snapshot().rtt) / float64(time.Millisecond)
+	})
+	uw.successGauge = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name:        "upstream_success_rate",
+		Help:        "The EWMA success rate used by weighted selection, 0 means no sample yet",
+		ConstLabels: lb,
+	}, func() float64 {
+		s := uw.stats.snapshot()
+		if s.outcomes == 0 {
+			return 0
+		}
+		return s.successRate
+	})
+	return uw
 }
 
 func (uw *upstreamWrapper) registerMetricsTo(r prometheus.Registerer) error {
@@ -102,6 +133,9 @@ func (uw *upstreamWrapper) registerMetricsTo(r prometheus.Registerer) error {
 		uw.errTotal,
 		uw.thread,
 		uw.responseLatency,
+		uw.hedgeTotal,
+		uw.rttGauge,
+		uw.successGauge,
 		uw.connOpened,
 		uw.connClosed,
 	} {
@@ -122,19 +156,26 @@ func (uw *upstreamWrapper) name() string {
 }
 
 func (uw *upstreamWrapper) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
-	uw.queryTotal.Inc()
-
-	start := time.Now()
 	uw.thread.Inc()
 	r, err := uw.u.ExchangeContext(ctx, m)
 	uw.thread.Dec()
-
-	if err != nil {
-		uw.errTotal.Inc()
-	} else {
-		uw.responseLatency.Observe(float64(time.Since(start).Milliseconds()))
-	}
 	return r, err
+}
+
+func (uw *upstreamWrapper) recordAttempt(source query_context.QuerySource, elapsed time.Duration, reason string) {
+	src := string(source)
+	if src == "" {
+		src = string(query_context.QuerySourceForeground)
+	}
+	outcome := "ok"
+	if reason != "" {
+		outcome = "error"
+	}
+	uw.queryTotal.WithLabelValues(src).Inc()
+	uw.responseLatency.WithLabelValues(src, outcome).Observe(float64(elapsed.Milliseconds()))
+	if reason != "" {
+		uw.errTotal.WithLabelValues(src, reason).Inc()
+	}
 }
 
 func (uw *upstreamWrapper) Close() error {

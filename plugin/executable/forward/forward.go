@@ -132,13 +132,16 @@ var _ sequence.Executable = (*Forward)(nil)
 var _ sequence.QuickConfigurableExec = (*Forward)(nil)
 
 type Forward struct {
-	args         *Args
-	selection    selectionConfig
-	queryTimeout time.Duration
-	rnd          func() float64 // nil means rand.Float64; overridable for deterministic tests.
-	logger       *zap.Logger
-	us           []*upstreamWrapper
-	tag2Upstream map[string]*upstreamWrapper // for fast tag lookup only.
+	args             *Args
+	selection        selectionConfig
+	queryTimeout     time.Duration
+	rnd              func() float64 // nil means rand.Float64; overridable for deterministic tests.
+	logger           *zap.Logger
+	us               []*upstreamWrapper
+	tag2Upstream     map[string]*upstreamWrapper // for fast tag lookup only.
+	metricsTag       string
+	requestsTotal    *prometheus.CounterVec
+	rateLimitedTotal *prometheus.CounterVec
 }
 
 type selectionConfig struct {
@@ -241,7 +244,9 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 		queryTimeout: queryTimeout,
 		logger:       opt.Logger,
 		tag2Upstream: make(map[string]*upstreamWrapper),
+		metricsTag:   opt.MetricsTag,
 	}
+	f.initMetrics()
 
 	applyGlobal := func(c *UpstreamConfig) {
 		utils.SetDefaultString(&c.Socks5, args.Socks5)
@@ -363,7 +368,29 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 	return f, nil
 }
 
+func (f *Forward) initMetrics() {
+	lb := map[string]string{"tag": f.metricsTag}
+	f.requestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "requests_total",
+		Help:        "The total number of forward exchanges by query source",
+		ConstLabels: lb,
+	}, []string{"source"})
+	f.rateLimitedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "rate_limited_total",
+		Help:        "The total number of forward exchanges that failed because all upstreams were rate limited",
+		ConstLabels: lb,
+	}, []string{"source"})
+}
+
 func (f *Forward) RegisterMetricsTo(r prometheus.Registerer) error {
+	if len(f.metricsTag) > 0 {
+		if err := r.Register(f.requestsTotal); err != nil {
+			return err
+		}
+		if err := r.Register(f.rateLimitedTotal); err != nil {
+			return err
+		}
+	}
 	for _, wu := range f.us {
 		// Only register metrics for upstream that has a tag.
 		if len(wu.cfg.Tag) == 0 {
@@ -463,22 +490,29 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	}()
 
 	candidates := append([]*upstreamWrapper(nil), us...)
+	source := string(query_context.QuerySourceFromContext(ctx))
+	f.requestsTotal.WithLabelValues(source).Inc()
+	var r *dns.Msg
 	switch f.selection.algorithm {
 	case AlgorithmSerial:
-		return st.runSerial(candidates)
+		r, err = st.runSerial(candidates)
 	case AlgorithmRTTWeighted:
-		return st.runWeighted(candidates, weightByRTT)
+		r, err = st.runWeighted(candidates, weightByRTT)
 	case AlgorithmSuccessRateWeighted:
-		return st.runWeighted(candidates, weightBySuccessRate)
+		r, err = st.runWeighted(candidates, weightBySuccessRate)
 	case AlgorithmSmartWeighted:
-		return st.runWeighted(candidates, weightBySmart)
+		r, err = st.runWeighted(candidates, weightBySmart)
 	case AlgorithmParallel:
 		shuffleUpstreams(candidates)
-		return st.runParallel(candidates)
+		r, err = st.runParallel(candidates)
 	default:
 		shuffleUpstreams(candidates)
-		return st.runSerial(candidates)
+		r, err = st.runSerial(candidates)
 	}
+	if errors.Is(err, errAllUpstreamsRateLimited) {
+		f.rateLimitedTotal.WithLabelValues(source).Inc()
+	}
+	return r, err
 }
 
 func validateResponse(r *dns.Msg, opcode int, question dns.Question, wantID uint16) error {

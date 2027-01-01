@@ -70,7 +70,7 @@ func NewCollector(r prometheus.Registerer, name string) (*Collector, error) {
 		responseLatency: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:        "response_latency_millisecond",
 			Help:        "The response latency in millisecond",
-			Buckets:     []float64{1, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000},
+			Buckets:     []float64{1, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000},
 			ConstLabels: lb,
 		}),
 	}

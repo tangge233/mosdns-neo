@@ -24,16 +24,20 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"net"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
+	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"go.uber.org/zap"
 )
 
-const errAllUpstreamsRateLimited = "all upstreams are rate limited"
+const errAllUpstreamsRateLimitedMsg = "all upstreams are rate limited"
+
+var errAllUpstreamsRateLimited = errors.New(errAllUpstreamsRateLimitedMsg)
 
 type attemptResult struct {
 	r   *dns.Msg
@@ -122,7 +126,7 @@ func (st *exchangeState) waitForLimit(candidates []*upstreamWrapper, untried []b
 		return nil
 	}
 	if delay <= 0 {
-		return errors.New(errAllUpstreamsRateLimited)
+		return errAllUpstreamsRateLimited
 	}
 	now := time.Now()
 	deadline := st.waitDeadline
@@ -130,7 +134,7 @@ func (st *exchangeState) waitForLimit(candidates []*upstreamWrapper, untried []b
 		deadline = cd
 	}
 	if now.Add(delay).After(deadline) {
-		return errors.New(errAllUpstreamsRateLimited)
+		return errAllUpstreamsRateLimited
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -163,6 +167,34 @@ func (st *exchangeState) finalResult() (*dns.Msg, error) {
 	return nil, errors.New("all upstream servers failed")
 }
 
+// attemptErrorReason classifies a failed attempt for metrics. It returns an
+// empty string when the attempt did not fail.
+func attemptErrorReason(err error, invalidResp bool, callerCtx context.Context, canceledByCaller bool) string {
+	if err == nil {
+		return ""
+	}
+	if invalidResp {
+		return "invalid_response"
+	}
+	if canceledByCaller {
+		if errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
+			return "caller_timeout"
+		}
+		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	return "transport"
+}
+
 func (st *exchangeState) launch(u *upstreamWrapper) {
 	qc := copyPayload(st.payload)
 	st.wg.Add(1)
@@ -176,6 +208,7 @@ func (st *exchangeState) launch(u *upstreamWrapper) {
 
 		var r *dns.Msg
 		var err error
+		invalidResp := false
 		respPayload, retErr := u.ExchangeContext(upstreamCtx, *qc)
 		if respPayload != nil {
 			defer pool.ReleaseBuf(respPayload)
@@ -184,6 +217,7 @@ func (st *exchangeState) launch(u *upstreamWrapper) {
 			err = retErr
 		} else if respPayload == nil {
 			err = errors.New("upstream returned nil response")
+			invalidResp = true
 		} else {
 			r = new(dns.Msg)
 			err = r.Unpack(*respPayload)
@@ -192,6 +226,7 @@ func (st *exchangeState) launch(u *upstreamWrapper) {
 			}
 			if err != nil {
 				r = nil
+				invalidResp = true
 			}
 		}
 		elapsed := time.Since(start)
@@ -199,6 +234,7 @@ func (st *exchangeState) launch(u *upstreamWrapper) {
 		canceledByCaller := err != nil &&
 			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) &&
 			(st.ctx.Err() != nil || st.callerCtx.Err() != nil)
+		u.recordAttempt(query_context.QuerySourceFromContext(st.callerCtx), elapsed, attemptErrorReason(err, invalidResp, st.callerCtx, canceledByCaller))
 		if !canceledByCaller {
 			switch {
 			case err != nil:
@@ -437,6 +473,7 @@ func (st *exchangeState) runWeighted(candidates []*upstreamWrapper, kind weighte
 			launchAt(primary)
 			for _, pos := range st.hedgeExtras(weights, primary) {
 				if tryAcquire(availableUs[pos], now) {
+					availableUs[pos].hedgeTotal.Inc()
 					launchAt(pos)
 				}
 			}

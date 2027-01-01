@@ -38,6 +38,7 @@ func newExecBootstrapResolver(exec sequence.Executable, tag string) bootstrap.Re
 		q.RecursionDesired = true
 
 		qCtx := query_context.NewContext(q)
+		ctx = query_context.WithQuerySource(ctx, query_context.QuerySourceBootstrap)
 		if err := exec.Exec(ctx, qCtx); err != nil {
 			return netip.Addr{}, 0, fmt.Errorf("bootstrap executable %s: %w", tag, err)
 		}

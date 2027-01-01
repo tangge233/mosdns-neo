@@ -23,7 +23,7 @@ func newTestQuery() *query_context.Context {
 }
 
 func newSelectorForward(algorithm string, parallel int, ws ...*upstreamWrapper) *Forward {
-	return &Forward{
+	f := &Forward{
 		args: &Args{},
 		selection: selectionConfig{
 			algorithm:         algorithm,
@@ -36,6 +36,8 @@ func newSelectorForward(algorithm string, parallel int, ws ...*upstreamWrapper) 
 		us:           ws,
 		tag2Upstream: make(map[string]*upstreamWrapper),
 	}
+	f.initMetrics()
+	return f
 }
 
 func newSelectorWrapper(tag string, u upstream.Upstream, qps float64, burst int) *upstreamWrapper {

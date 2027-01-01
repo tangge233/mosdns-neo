@@ -66,7 +66,7 @@ type lazyMetrics struct {
 	updateTotal    prometheus.Counter
 	updateErrTotal prometheus.Counter
 	exhaustedTotal prometheus.Counter
-	skippedTotal   prometheus.Counter
+	skippedTotal   *prometheus.CounterVec
 }
 
 func newLazyMetrics(lb map[string]string) lazyMetrics {
@@ -86,11 +86,11 @@ func newLazyMetrics(lb map[string]string) lazyMetrics {
 			Help:        "The total number of cache slots expired after repeated background refresh failures",
 			ConstLabels: lb,
 		}),
-		skippedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+		skippedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "lazy_update_skipped_total",
-			Help:        "The total number of background refreshes skipped by rate limit, cooldown or concurrency cap",
+			Help:        "The total number of background refreshes skipped by reason",
 			ConstLabels: lb,
-		}),
+		}, []string{"reason"}),
 	}
 }
 
@@ -131,23 +131,39 @@ func validateLazyArgs(a *Args) error {
 // beginLazyUpdate starts a tracked background refresh for inflightKey.
 // Refreshes are deduplicated per key, rate-limited, bounded in concurrency and
 // suppressed for keys whose previous refresh failed within the cooldown window.
+// skipLazyUpdate records a skipped background refresh with its reason and
+// reports false for callers.
+func (c *Cache) skipLazyUpdate(reason string) bool {
+	c.lazyMetrics.skippedTotal.WithLabelValues(reason).Inc()
+	return false
+}
+
+func (c *Cache) lazyInflightLen() float64 {
+	c.lazyMu.Lock()
+	defer c.lazyMu.Unlock()
+	return float64(len(c.lazyInflight))
+}
+
 func (c *Cache) beginLazyUpdate(inflightKey string) bool {
 	if c.lazyUpdateDisabled {
-		return false
+		return c.skipLazyUpdate("disabled")
 	}
 	if state, _, ok := c.lazyCooldown.Get(lazyKey(inflightKey)); ok && time.Now().UnixNano() < state.cooldownUntil {
-		return false
+		return c.skipLazyUpdate("cooldown")
 	}
 	c.lazyMu.Lock()
 	defer c.lazyMu.Unlock()
 	if c.lazyClosing {
-		return false
+		return c.skipLazyUpdate("closing")
 	}
-	if _, exists := c.lazyInflight[inflightKey]; exists || len(c.lazyInflight) >= c.lazyMaxConcurrent {
-		return false
+	if _, exists := c.lazyInflight[inflightKey]; exists {
+		return c.skipLazyUpdate("inflight")
+	}
+	if len(c.lazyInflight) >= c.lazyMaxConcurrent {
+		return c.skipLazyUpdate("concurrency")
 	}
 	if !c.lazyLimiter.Allow() {
-		return false
+		return c.skipLazyUpdate("rate_limit")
 	}
 	c.lazyInflight[inflightKey] = struct{}{}
 	c.lazyWG.Add(1)
@@ -180,6 +196,7 @@ func (c *Cache) doLazyUpdate(msgKey []byte, qCtx *query_context.Context, next se
 		}
 		ctx, cancel := context.WithTimeout(parent, c.lazyTimeout)
 		defer cancel()
+		ctx = query_context.WithQuerySource(ctx, query_context.QuerySourceLazy)
 
 		err := next.ExecNext(ctx, qCtxCopy)
 		r := qCtxCopy.R()

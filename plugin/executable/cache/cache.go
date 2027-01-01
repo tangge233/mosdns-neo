@@ -145,10 +145,11 @@ type Cache struct {
 	lazyUpdateDisabled bool
 
 	lazyMetrics
-	queryTotal   prometheus.Counter
-	hitTotal     prometheus.Counter
-	lazyHitTotal prometheus.Counter
-	size         prometheus.GaugeFunc
+	inflightGauge prometheus.GaugeFunc
+	queryTotal    prometheus.Counter
+	hitTotal      prometheus.Counter
+	lazyHitTotal  prometheus.Counter
+	size          prometheus.GaugeFunc
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
@@ -258,6 +259,12 @@ func NewCache(args *Args, opts Opts) (*Cache, error) {
 		}),
 	}
 
+	p.inflightGauge = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name:        "lazy_update_inflight",
+		Help:        "The number of background cache refreshes currently in flight",
+		ConstLabels: lb,
+	}, p.lazyInflightLen)
+
 	if err := p.loadDump(); err != nil {
 		p.logger.Error("failed to load cache dump", zap.Error(err))
 	}
@@ -268,7 +275,7 @@ func NewCache(args *Args, opts Opts) (*Cache, error) {
 
 func (c *Cache) RegMetricsTo(r prometheus.Registerer) error {
 	collectors := append([]prometheus.Collector{
-		c.queryTotal, c.hitTotal, c.lazyHitTotal, c.size,
+		c.queryTotal, c.hitTotal, c.lazyHitTotal, c.size, c.inflightGauge,
 	}, c.lazyMetrics.collectors()...)
 	for _, collector := range collectors {
 		if err := r.Register(collector); err != nil {
@@ -293,9 +300,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	it, fixedTTL, lazyHit := lookupCachedItem(msgKey, c.backend, lazyTtl, time.Now().UnixNano())
 	if lazyHit {
 		c.lazyHitTotal.Inc()
-		if !c.doLazyUpdate(msgKey, qCtx, next) {
-			c.skippedTotal.Inc()
-		}
+		c.doLazyUpdate(msgKey, qCtx, next)
 	}
 	hit := it != nil
 	var respVer uint64
