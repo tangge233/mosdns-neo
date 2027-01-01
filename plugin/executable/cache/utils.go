@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,10 @@ import (
 )
 
 const cacheKeyVersion = 1
+
+var clientOptScratchPool = sync.Pool{
+	New: func() any { return new(dns.OPT) },
+}
 
 // getMsgKey builds the cache key for the effective upstream query at this
 // cache position. It returns ok=false if the query should not be cached.
@@ -122,12 +127,14 @@ func getMsgKey(qCtx *query_context.Context) (key []byte, bufp *[]byte, ok bool) 
 	clear(hdr)
 	binary.BigEndian.PutUint16(hdr[10:12], 1)
 
-	optTTL := clientOpt.Hdr.Ttl
-	optRdlength := clientOpt.Hdr.Rdlength
-	clientOpt.Hdr.Ttl &= 0x00FFFFFF
-	end, err := dns.PackRR(clientOpt, buf, optMsgStart+12, nil, false)
-	clientOpt.Hdr.Ttl = optTTL
-	clientOpt.Hdr.Rdlength = optRdlength
+	// Pack a scratch copy of the OPT header so the caller's shared ClientOpt
+	// stays read-only and concurrent lazy updates cannot race on its header.
+	optScratch := clientOptScratchPool.Get().(*dns.OPT)
+	*optScratch = *clientOpt
+	optScratch.Hdr.Ttl &= 0x00FFFFFF
+	end, err := dns.PackRR(optScratch, buf, optMsgStart+12, nil, false)
+	*optScratch = dns.OPT{}
+	clientOptScratchPool.Put(optScratch)
 	if err != nil {
 		pool.ReleaseBuf(bufp)
 		return nil, nil, false
@@ -576,30 +583,41 @@ func saveRespToCache(msgKey []byte, r *dns.Msg, upstreamOpt *dns.OPT, backend *s
 	}
 
 	var msgTtl time.Duration
-	var cacheTtl time.Duration
 	switch r.Rcode {
 	case dns.RcodeNameError:
 		msgTtl = time.Second * 30
-		cacheTtl = msgTtl
 	case dns.RcodeServerFailure:
 		msgTtl = time.Second * 5
-		cacheTtl = msgTtl
 	case dns.RcodeSuccess:
 		minTTL := dnsutils.GetMinimalTTL(r)
 		if len(r.Answer) == 0 { // Empty answer. Set ttl between 0~300.
-			const maxEmtpyAnswerTtl = 300
-			msgTtl = time.Duration(min(minTTL, maxEmtpyAnswerTtl)) * time.Second
-			cacheTtl = msgTtl
+			const maxEmptyAnswerTTL = 300
+			msgTtl = time.Duration(min(minTTL, maxEmptyAnswerTTL)) * time.Second
 		} else {
-			msgTtl = time.Duration(minTTL) * time.Second
-			if lazyCacheTtl > 0 {
-				cacheTtl = time.Duration(lazyCacheTtl) * time.Second
-			} else {
-				cacheTtl = msgTtl
+			if int64(minTTL) > maxCacheTTLSeconds {
+				minTTL = uint32(maxCacheTTLSeconds)
 			}
+			msgTtl = time.Duration(minTTL) * time.Second
 		}
 	}
-	if msgTtl <= 0 || cacheTtl <= 0 {
+	if msgTtl <= 0 {
+		return false
+	}
+	if msgTtl > maxDumpExpiration {
+		msgTtl = maxDumpExpiration
+	}
+
+	cacheTtl := msgTtl
+	if lazyCacheTtl > 0 {
+		additional := time.Duration(lazyCacheTtl) * time.Second
+		if additional > 0 {
+			cacheTtl += additional
+		}
+		if cacheTtl > maxDumpExpiration {
+			cacheTtl = maxDumpExpiration
+		}
+	}
+	if cacheTtl <= 0 {
 		return false
 	}
 

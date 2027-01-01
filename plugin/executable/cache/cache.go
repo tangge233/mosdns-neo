@@ -289,6 +289,9 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 func (c *Cache) beginLazyUpdate(inflightKey string) bool {
 	c.lazyMu.Lock()
 	defer c.lazyMu.Unlock()
+	if c.lazyClosing {
+		return false
+	}
 	if c.lazyInflight == nil {
 		c.lazyInflight = make(map[string]struct{})
 	}
@@ -296,6 +299,7 @@ func (c *Cache) beginLazyUpdate(inflightKey string) bool {
 		return false
 	}
 	c.lazyInflight[inflightKey] = struct{}{}
+	c.lazyWG.Add(1)
 	return true
 }
 
@@ -303,6 +307,7 @@ func (c *Cache) endLazyUpdate(inflightKey string) {
 	c.lazyMu.Lock()
 	delete(c.lazyInflight, inflightKey)
 	c.lazyMu.Unlock()
+	c.lazyWG.Done()
 }
 
 func (c *Cache) doLazyUpdate(msgKey []byte, qCtx *query_context.Context, next sequence.ChainWalker) {
@@ -317,7 +322,11 @@ func (c *Cache) doLazyUpdate(msgKey []byte, qCtx *query_context.Context, next se
 		defer c.endLazyUpdate(inflightKey)
 
 		c.logger.Debug("start lazy cache update", qCtxCopy.InfoField())
-		ctx, cancel := context.WithTimeout(context.Background(), defaultLazyUpdateTimeout)
+		parent := c.lazyCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, defaultLazyUpdateTimeout)
 		defer cancel()
 
 		err := next.ExecNext(ctx, qCtxCopy)
@@ -337,8 +346,15 @@ func (c *Cache) doLazyUpdate(msgKey []byte, qCtx *query_context.Context, next se
 
 func (c *Cache) Close() error {
 	c.closeOnce.Do(func() {
+		c.lazyMu.Lock()
+		c.lazyClosing = true
+		c.lazyMu.Unlock()
 		close(c.closeNotify)
+		if c.lazyCancel != nil {
+			c.lazyCancel()
+		}
 		c.dumpWG.Wait()
+		c.lazyWG.Wait()
 		if err := c.dumpCache(); err != nil {
 			c.logger.Error("failed to dump cache", zap.Error(err))
 		}
@@ -350,8 +366,15 @@ func (c *Cache) Close() error {
 // initialization fails after NewCache has already started them.
 func (c *Cache) abort() {
 	c.closeOnce.Do(func() {
+		c.lazyMu.Lock()
+		c.lazyClosing = true
+		c.lazyMu.Unlock()
 		close(c.closeNotify)
+		if c.lazyCancel != nil {
+			c.lazyCancel()
+		}
 		c.dumpWG.Wait()
+		c.lazyWG.Wait()
 	})
 	_ = c.backend.Close()
 }
@@ -536,9 +559,14 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 		return nil
 	}
 
-	err = c.backend.snapshot(time.Now().UnixNano(), func(entries []storeEntry) error {
+	now := time.Now()
+	maxExpiration := now.Add(maxDumpExpiration).UnixNano()
+	err = c.backend.snapshot(now.UnixNano(), func(entries []storeEntry) error {
 		for _, e := range entries {
 			it := e.it
+			if e.exp > maxExpiration || it.msgExp > maxExpiration {
+				continue
+			}
 			var appendErr error
 			blockMsgs, appendErr = appendDumpMsg(blockMsgs, it)
 			if appendErr != nil {
@@ -574,7 +602,8 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 }
 
 // readDump reads dumped data from r. It returns the number of entries read
-// and any error encountered.
+// and any error encountered. Entries are validated and staged before being
+// committed to the backend, so a failed load never applies partial data.
 func (c *Cache) readDump(r io.Reader) (int, error) {
 	en := 0
 	gr, err := gzip.NewReader(r)
@@ -586,17 +615,25 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 		return en, fmt.Errorf("invalid or old cache dump, header is %s, want %s", gr.Name, dumpHeader)
 	}
 
-	limited := &io.LimitedReader{R: gr, N: maxDumpDecompressed}
+	type pendingEntry struct {
+		it  *item
+		exp int64
+	}
+	var pending []pendingEntry
+
+	// Limit to maxDumpDecompressed+1 bytes so an input exactly at the limit
+	// is distinguishable from an oversized input at a block boundary.
+	limited := &io.LimitedReader{R: gr, N: maxDumpDecompressed + 1}
 	var errReadHeaderEOF = errors.New("")
 	readBlock := func() error {
 		h := pool.GetBuf(8)
 		defer pool.ReleaseBuf(h)
 		_, err := io.ReadFull(limited, *h)
 		if err != nil {
+			if limited.N <= 0 {
+				return fmt.Errorf("cache dump exceeds decompressed size limit")
+			}
 			if errors.Is(err, io.EOF) {
-				if limited.N <= 0 {
-					return fmt.Errorf("cache dump exceeds decompressed size limit")
-				}
 				return errReadHeaderEOF
 			}
 			return fmt.Errorf("failed to read block header, %w", err)
@@ -610,7 +647,7 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 		defer pool.ReleaseBuf(b)
 		_, err = io.ReadFull(limited, *b)
 		if err != nil {
-			if errors.Is(err, io.EOF) && limited.N <= 0 {
+			if limited.N <= 0 {
 				return fmt.Errorf("cache dump exceeds decompressed size limit")
 			}
 			return fmt.Errorf("failed to read block data, %w", err)
@@ -626,16 +663,37 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 		}
 		en += len(block.GetEntries())
 		now := time.Now()
-		nowNano := now.UnixNano()
+		nowSec := now.Unix()
+		maxExpSec := nowSec + maxCacheTTLSeconds
 		for _, entry := range block.GetEntries() {
-			cacheExpTime := time.Unix(entry.GetCacheExpirationTime(), 0)
-			msgExpTime := time.Unix(entry.GetMsgExpirationTime(), 0)
-			if cacheExpTime.After(now.Add(maxDumpExpiration)) || msgExpTime.After(now.Add(maxDumpExpiration)) {
+			cacheExpUnix := entry.GetCacheExpirationTime()
+			msgExpUnix := entry.GetMsgExpirationTime()
+			if cacheExpUnix < 0 || msgExpUnix < 0 || cacheExpUnix > maxExpSec || msgExpUnix > maxExpSec {
 				return fmt.Errorf("invalid cache expiration time")
 			}
+			if msgExpUnix > cacheExpUnix {
+				// Compatibility with older dumps created when lazy_cache_ttl
+				// was misinterpreted as total retention; cap record expiry at
+				// the cache slot expiry.
+				msgExpUnix = cacheExpUnix
+			}
+			cacheExpTime := time.Unix(cacheExpUnix, 0)
+			if now.After(cacheExpTime) {
+				continue
+			}
+			msgExpTime := time.Unix(msgExpUnix, 0)
 			storedUnix := entry.GetMsgStoredTime()
 			var storedTime time.Time
+			if storedUnix < 0 {
+				return fmt.Errorf("invalid cache stored time")
+			}
 			if storedUnix > 0 {
+				if storedUnix > maxExpSec {
+					return fmt.Errorf("invalid cache stored time")
+				}
+				if storedUnix > nowSec {
+					storedUnix = nowSec
+				}
 				storedTime = time.Unix(storedUnix, 0)
 			} else {
 				// Older dumps did not populate msg_stored_time. Avoid
@@ -654,9 +712,7 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 			if err != nil {
 				return fmt.Errorf("failed to encode cached dns msg, %w", err)
 			}
-			if !now.After(cacheExpTime) {
-				c.backend.put(i, cacheExpTime.UnixNano(), nowNano)
-			}
+			pending = append(pending, pendingEntry{it: i, exp: cacheExpTime.UnixNano()})
 		}
 		return nil
 	}
@@ -673,6 +729,10 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 
 	if err != nil {
 		return en, err
+	}
+	commitNow := time.Now().UnixNano()
+	for _, p := range pending {
+		c.backend.put(p.it, p.exp, commitNow)
 	}
 	return en, nil
 }
