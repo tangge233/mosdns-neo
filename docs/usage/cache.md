@@ -5,7 +5,8 @@
   type: cache
   args:
     size: 40960             # 最大条目数，默认 1024，内部按分片精确分配总容量
-    lazy_cache_ttl: 86400   # 过期后的惰性缓存时长（秒），0 或未设置表示关闭
+    algorithm: sieve        # 淘汰算法：sieve（默认） | clock | wtinylfu
+    lazy_cache_ttl: 86400   # 记录 TTL 过期后的额外惰性缓存时长（秒），0 或未设置表示关闭
     dump_file: cache.dump   # 可选，持久化文件
     dump_interval: 600      # 自动 dump 间隔（秒），默认 600
 ```
@@ -19,7 +20,8 @@
   - `NXDOMAIN`：固定 30 秒。
   - `SERVFAIL`：固定 5 秒。
   - 其他响应码：不缓存。
-- 当 `lazy_cache_ttl > 0` 时，缓存条目在记录 TTL 过期后仍会保留。命中过期条目时返回旧响应，并将 TTL 改为 5 秒，同时在后台按缓存键去重刷新，刷新超时为 5 秒。同一个缓存键同时只允许一个刷新任务，全局最多有 64 个刷新任务并发执行。达到全局上限时，本次命中仍返回旧响应，但不启动新的刷新，等待后续查询再触发。
+  - 实际记录 TTL 和缓存保留时间最多被截断到 10 年，与 dump 的安全校验上限一致。
+- 当 `lazy_cache_ttl > 0` 时，它表示**记录 TTL 过期后额外保留的时间**（不是缓存总寿命）：缓存槽位的保留时间为 `记录 TTL + lazy_cache_ttl`，适用于所有可缓存响应（包括 `NXDOMAIN`、`SERVFAIL` 和空回答的 `NOERROR`）。命中过期条目时返回旧响应，并将响应 TTL 改为 5 秒，同时在后台按缓存键去重刷新，刷新超时为 5 秒。同一个缓存键同时只允许一个刷新任务，全局最多有 64 个刷新任务并发执行。达到全局上限时，本次命中仍返回旧响应，但不启动新的刷新，等待后续查询再触发；关闭时会取消并等待正在执行的刷新任务。
 - 常规命中会按存储时间递减记录 TTL。
 - 命中后仍会执行后续规则链。**因此常见写法是在 cache 之后检查 `has_resp` 并执行 `accept`**，否则后续 forward 会再次查询：
 
@@ -30,16 +32,27 @@
 - exec: "$forward"
 ```
 
-- 容量达到 `size` 时，优先淘汰已过期条目。如果没有过期条目，则按近似 CLOCK（时钟）算法采样淘汰。
-- 配置 `dump_file` 时，启动会加载 dump 文件。每隔 `dump_interval` 秒，在至少 1024 个键发生变化时自动执行 dump。退出时总是执行 dump。dump 文件采用 gzip 压缩的 Protocol Buffers（Protobuf）格式，文件头标记为 `mosdns_neo_cache_v3`。写入时先写入同目录临时文件，再进行原子重命名。
-- 快速配置：`cache [size]`。该方式不注册指标和 API，也不支持惰性缓存与 dump。
+- 容量达到 `size` 时按 `algorithm` 选择淘汰策略；三种算法使用同一套 TTL 过期语义和分片结构：
+
+| 算法 | 行为 | 命中路径 | 适用于 |
+| --- | --- | --- | --- |
+| `sieve`（默认） | 单 FIFO 队列 + visited 位，命中只置位，淘汰手从队尾向队头清位并淘汰首个未访问条目 | 读锁 + 原子位，不移动队列 | 平衡命中率、实现复杂度和吞吐 |
+| `clock` | 环形队列 + reference 位，命中只置位，淘汰手循环给第二次机会；新条目 reference 位置 1 | 读锁 + 原子位，不移动环形队列 | 追求极致吞吐和较低元数据开销 |
+| `wtinylfu` | 约 1% LRU 窗口 + 主缓存 SLRU（protected 上限约 80%，其余 probation）；主缓存未满时窗口淘汰候选直接进入 probation，主缓存满时需在 4-bit Count-Min Sketch 频率估计上严格高于 probation 淘汰候选才准入；频率草图按当前分片容量约每缓存条目 4~8 字节，并在约 10 倍容量的访问样本后减半老化；每分片窗口大小为 `max(1, ceil(分片容量/100))` | 分片写锁 + 更新 LRU/SLRU 链表与频率草图 | 追求更高命中率，可接受低于 CLOCK/SIEVE 的吞吐和额外草图内存 |
+
+- 不支持 `arc`；旧配置若写 `algorithm: arc` 会在启动时得到明确错误，请改用 `wtinylfu`、`sieve` 或 `clock`。省略 `algorithm` 时默认使用 `sieve`；如需优先吞吐可显式配置 `clock`。
+- 读取过期条目按 miss 处理；后台每 10 秒每个分片增量扫描最多 1024 个槽位回收过期条目。容量淘汰严格按所选算法进行，不保证在淘汰前全局扫描所有已过期条目；被策略选中的过期条目也可能直接淘汰。
+- 配置 `dump_file` 时，启动会加载 dump 文件。每隔 `dump_interval` 秒，在至少 1024 个键发生变化时自动执行 dump。退出时总是执行 dump（会等待正在执行的 lazy 刷新取消或完成）。dump 文件采用 gzip 压缩的 Protocol Buffers（Protobuf）格式，文件头标记为 `mosdns_neo_cache_v3`。写入时先写入同目录临时文件，再进行原子重命名。
+- 读取 dump 时校验过期时间范围（拒绝负数、超过当前时间 10 年的值），已过期条目会被跳过；所有块校验成功后才提交到缓存，加载失败不会留下部分数据。dump 不持久化算法内部状态（窗口/SLRU 分段、访问位、频率草图），重启后按加载时的 `put` 顺序重建当前 `algorithm` 的状态；旧版本中缓存保留时间早于记录过期时间的条目会在加载时按缓存保留时间截断。
+- `lazy_cache_ttl` 与 `dump_interval` 的上限均为 `315360000` 秒（10 年）；`lazy_cache_ttl` 不能为负数，超过上限会在启动时报错。
+- 快速配置：`cache [size]`。该方式使用默认 `sieve` 算法，不注册指标和 API，也不支持惰性缓存与 dump。
 
 **API**（仅在配置为具名插件时提供）：
 
 | 方法与路径 | 功能 |
 | --- | --- |
-| `POST /plugins/<tag>/flush` | 清空缓存。 |
+| `POST /plugins/<tag>/flush` | 清空缓存（同时重置所选算法状态）。 |
 | `GET /plugins/<tag>/dump` | 下载当前缓存 dump 文件，类型为 `application/octet-stream`。 |
-| `POST /plugins/<tag>/load_dump` | 上传 dump 文件并载入缓存。请求体上限 128 MiB。解压后数据上限为 512 MiB，最多 1,048,576 条。 |
+| `POST /plugins/<tag>/load_dump` | 上传 dump 文件并载入缓存。请求体上限 128 MiB。解压后数据上限为 512 MiB，最多 1,048,576 条；校验失败时不会部分载入。 |
 
 **指标**：`mosdns_neo_cache_query_total`、`mosdns_neo_cache_hit_total`、`mosdns_neo_cache_lazy_hit_total`、`mosdns_neo_cache_size_current`。标签为 `tag`。

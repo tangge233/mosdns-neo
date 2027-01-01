@@ -76,7 +76,7 @@ mosdns-neo start -c config.yaml
 | [规则与 sequence](./sequence.md) | `sequence` 规则语法、快速配置、`$tag` 引用、流程控制（`accept`、`reject`、`return`、`jump`、`goto`）、递归执行器与普通执行器分类 |
 | [数据集合与匹配器](./matchers.md) | `domain_set`、`ip_set`、域名与 IP 表达式语法、全部匹配器、`string_exp`、`mark` |
 | [forward — 上游转发](./forward.md) | 上游协议、拨号、引导解析（bootstrap）、每秒查询数（QPS）限流、选择算法、指标 |
-| [cache — 缓存](./cache.md) | 缓存条件、生存时间（TTL）规则、惰性缓存、持久化、API 与指标 |
+| [cache — 缓存](./cache.md) | 缓存条件、生存时间（TTL）规则、淘汰算法（CLOCK/SIEVE/W-TinyLFU）、惰性缓存、持久化、API 与指标 |
 | [DNS 选项、TTL 与双栈](./dns-options.md) | `ecs_handler`、`forward_edns0opt`、`ttl`、`prefer_ipv4` 与 `prefer_ipv6` |
 | [本地应答与重定向](./local-answers.md) | `hosts`、`arbitrary`、`redirect`、`reverse_lookup` |
 | [分流策略](./routing.md) | `rate_limiter`、`fallback` |
