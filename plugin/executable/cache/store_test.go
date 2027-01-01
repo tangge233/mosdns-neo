@@ -34,6 +34,47 @@ func testItem(key string) *item {
 	return &item{data: b, keyLen: uint32(len(b))}
 }
 
+func TestStoreExpire(t *testing.T) {
+	for _, kind := range testEvictionKinds {
+		t.Run(fmt.Sprintf("kind-%d", kind), func(t *testing.T) {
+			s := newStore(1024, 0, kind)
+			defer s.Close()
+			now := time.Now().UnixNano()
+			key := []byte("expire-me")
+			it := testItem("expire-me")
+			s.put(it, now+int64(time.Hour), now)
+			if _, ok := s.get(key, now); !ok {
+				t.Fatal("entry not found before expire")
+			}
+			if !s.expire(key, now) {
+				t.Fatal("expire returned false for live entry")
+			}
+			if _, ok := s.get(key, now+1); ok {
+				t.Fatal("expired entry still returned by get")
+			}
+			if s.expire(key, now+1) {
+				t.Fatal("expire returned true for already expired entry")
+			}
+			if s.expire([]byte("missing"), now) {
+				t.Fatal("expire returned true for missing entry")
+			}
+			snapCount := 0
+			if err := s.snapshot(now+1, func(entries []storeEntry) error {
+				snapCount += len(entries)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if snapCount != 0 {
+				t.Fatalf("snapshot returned %d entries, want 0 after expire", snapCount)
+			}
+			if got := s.Len(); got != 1 {
+				t.Fatalf("Len() = %d, want 1 (reclaimed by GC)", got)
+			}
+		})
+	}
+}
+
 func TestStoreShardBackwardShift(t *testing.T) {
 	s := &storeShard{max: 12, policy: newSievePolicy()}
 	now := int64(100)

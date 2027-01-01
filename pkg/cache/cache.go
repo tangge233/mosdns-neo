@@ -202,6 +202,20 @@ func (c *Cache[K, V]) Store(key K, v V, expirationTime time.Time) {
 	}
 }
 
+// Delete removes the entry for key if present. It is a no-op for missing keys.
+func (c *Cache[K, V]) Delete(key K) {
+	hash := key.Sum()
+	sd := &c.shards[c.shardIndex(hash)]
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	idx := sd.findLocked(key, hash)
+	if idx < 0 {
+		return
+	}
+	sd.removeAtLocked(idx)
+	c.total.Add(-1)
+}
+
 // Len returns the current number of stored entries, including expired entries
 // awaiting cleanup.
 func (c *Cache[K, V]) Len() int {

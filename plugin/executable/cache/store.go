@@ -171,6 +171,22 @@ func (s *store) put(it *item, exp int64, now int64) {
 	}
 }
 
+// expire marks the live entry for key as expired at now so subsequent lookups
+// treat it as a miss and the next GC reclaims it. Eviction metadata is left
+// untouched; the slot is removed by the policy or GC as usual.
+func (s *store) expire(key []byte, now int64) bool {
+	hash := hashKey(key)
+	sd := &s.shards[s.shardIndex(hash)]
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	idx := sd.findLocked(key, hash)
+	if idx < 0 || sd.slots[idx].exp <= now {
+		return false
+	}
+	sd.slots[idx].exp = now - 1
+	return true
+}
+
 func (s *store) Len() int {
 	return int(s.total.Load())
 }

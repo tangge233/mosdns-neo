@@ -37,6 +37,7 @@ import (
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -612,5 +613,210 @@ func TestCacheLazyUpdateCloseCancelsAndWaits(t *testing.T) {
 	if c.beginLazyUpdate("late") {
 		c.endLazyUpdate("late")
 		t.Fatal("lazy update accepted after Close")
+	}
+}
+
+func TestLazyUpdateRateAndConcurrencyCaps(t *testing.T) {
+	c := mustNewCache(t, &Args{
+		Size:                 1024,
+		LazyCacheTTL:         60,
+		LazyUpdateQPS:        ptrFloat(1000),
+		LazyUpdateConcurrent: 2,
+	})
+	// Burst 1 with a fast refill exercises the rate gate deterministically.
+	c.lazyLimiter = rate.NewLimiter(rate.Limit(1000), 1)
+
+	if !c.beginLazyUpdate("a") {
+		t.Fatal("first lazy update rejected")
+	}
+	if c.beginLazyUpdate("b") {
+		c.endLazyUpdate("b")
+		t.Fatal("rate-limited lazy update accepted")
+	}
+	c.endLazyUpdate("a")
+
+	deadline := time.Now().Add(time.Second)
+	for !c.beginLazyUpdate("b") {
+		if time.Now().After(deadline) {
+			t.Fatal("rate limiter did not refill")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Disable the rate gate to exercise the concurrency cap in isolation.
+	c.lazyLimiter = rate.NewLimiter(rate.Inf, maxConcurrentLazyUpdates)
+	if !c.beginLazyUpdate("c") {
+		c.endLazyUpdate("b")
+		t.Fatal("second concurrent lazy update rejected")
+	}
+	if c.beginLazyUpdate("d") {
+		c.endLazyUpdate("d")
+		t.Fatal("lazy update beyond concurrency cap accepted")
+	}
+	c.endLazyUpdate("b")
+	c.endLazyUpdate("c")
+}
+
+func TestLazyUpdateFailureCooldown(t *testing.T) {
+	c := mustNewCache(t, &Args{Size: 1024, LazyCacheTTL: 60, LazyRetryInterval: 30})
+	c.lazyRetryInterval = 30 * time.Millisecond
+
+	qCtx := newCacheTestContext(false, "", "")
+	walker := sequence.NewChainWalker([]*sequence.ChainNode{{
+		E: sequence.ExecutableFunc(func(context.Context, *query_context.Context) error {
+			return errors.New("upstream timeout")
+		}),
+	}}, nil)
+
+	if !c.doLazyUpdate([]byte("failed-key"), qCtx, walker) {
+		t.Fatal("initial lazy update rejected")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		c.lazyMu.Lock()
+		inflight := len(c.lazyInflight)
+		c.lazyMu.Unlock()
+		if inflight == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lazy update did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if c.beginLazyUpdate("failed-key") {
+		c.endLazyUpdate("failed-key")
+		t.Fatal("failed key retried immediately without cooldown")
+	}
+	if !c.beginLazyUpdate("other-key") {
+		t.Fatal("other key blocked by failed key cooldown")
+	}
+	c.endLazyUpdate("other-key")
+
+	deadline = time.Now().Add(time.Second)
+	for !c.beginLazyUpdate("failed-key") {
+		if time.Now().After(deadline) {
+			t.Fatal("failed key was not retried after cooldown")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.endLazyUpdate("failed-key")
+}
+
+func waitLazyInflightZero(t *testing.T, c *Cache) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		c.lazyMu.Lock()
+		inflight := len(c.lazyInflight)
+		c.lazyMu.Unlock()
+		if inflight == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lazy update did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestLazyMaxRetryExpiresSlot(t *testing.T) {
+	c := mustNewCache(t, &Args{
+		Size:                 1024,
+		LazyCacheTTL:         60,
+		LazyUpdateQPS:        ptrFloat(1000),
+		LazyUpdateConcurrent: 4,
+		LazyRetryInterval:    1,
+		LazyMaxRetry:         2,
+	})
+	c.lazyRetryInterval = 10 * time.Millisecond
+
+	qCtx := newCacheTestContext(false, "", "")
+	msgKey := mustMsgKey(t, qCtx)
+	now := time.Now()
+	resp := new(dns.Msg)
+	resp.SetReply(qCtx.Q())
+	resp.Answer = []dns.RR{&dns.A{
+		Hdr: dns.RR_Header{Name: qCtx.Q().Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1},
+		A:   net.ParseIP("192.0.2.1").To4(),
+	}}
+	it, err := newItemFromMsg([]byte(msgKey), resp, nil, now.Add(-time.Hour), now.Add(-time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeItem(msgKey, it, now.Add(time.Hour), c.backend)
+
+	failWalker := sequence.NewChainWalker([]*sequence.ChainNode{{
+		E: sequence.ExecutableFunc(func(context.Context, *query_context.Context) error {
+			return errors.New("upstream timeout")
+		}),
+	}}, nil)
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		if !c.doLazyUpdate([]byte(msgKey), qCtx, failWalker) {
+			t.Fatalf("lazy update #%d rejected", attempt)
+		}
+		waitLazyInflightZero(t, c)
+		_, _, lazyHit := lookupCachedItem([]byte(msgKey), c.backend, expiredMsgTtl, time.Now().UnixNano())
+		if attempt < 2 && !lazyHit {
+			t.Fatalf("slot expired before lazy_max_retry was reached (attempt %d)", attempt)
+		}
+		if attempt == 2 && lazyHit {
+			t.Fatal("slot still serves lazy hits after lazy_max_retry was exhausted")
+		}
+		if attempt < 2 {
+			deadline := time.Now().Add(time.Second)
+			for !c.beginLazyUpdate(msgKey) {
+				if time.Now().After(deadline) {
+					t.Fatal("cooldown did not expire between retries")
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			c.endLazyUpdate(msgKey)
+		}
+	}
+
+	// Foreground cache miss must now go upstream and store a fresh response.
+	fresh := new(dns.Msg)
+	fresh.SetReply(qCtx.Q())
+	fresh.Answer = []dns.RR{&dns.A{
+		Hdr: dns.RR_Header{Name: qCtx.Q().Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.ParseIP("192.0.2.2").To4(),
+	}}
+	foregroundWalker := sequence.NewChainWalker([]*sequence.ChainNode{{
+		E: sequence.ExecutableFunc(func(_ context.Context, q *query_context.Context) error {
+			q.SetResponse(fresh.Copy())
+			return nil
+		}),
+	}}, nil)
+	if err := c.Exec(context.Background(), qCtx, foregroundWalker); err != nil {
+		t.Fatal(err)
+	}
+	got, _, lazyHit := lookupCachedItem([]byte(msgKey), c.backend, expiredMsgTtl, time.Now().UnixNano())
+	if got == nil || lazyHit {
+		t.Fatalf("fresh foreground response not cached: it=%v lazyHit=%v", got, lazyHit)
+	}
+	if m := got.Unpack(qCtx.Q().Id, 0); m == nil || len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "192.0.2.2" {
+		t.Fatalf("cached answer = %v, want 192.0.2.2", m)
+	}
+}
+
+func TestLazyUpdateDisabledAndTimeout(t *testing.T) {
+	c := mustNewCache(t, &Args{Size: 1024, LazyCacheTTL: 60, LazyUpdateQPS: ptrFloat(0)})
+	if c.doLazyUpdate([]byte("k"), newCacheTestContext(false, "", ""), sequence.NewChainWalker(nil, nil)) {
+		t.Fatal("lazy update started with lazy_update_qps=0")
+	}
+	if c.lazyTimeout != defaultLazyUpdateTimeout {
+		t.Fatalf("default lazyTimeout = %v, want %v", c.lazyTimeout, defaultLazyUpdateTimeout)
+	}
+
+	custom, err := NewCache(&Args{Size: 1024, LazyCacheTTL: 60}, Opts{QueryTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer custom.Close()
+	if custom.lazyTimeout != 3*time.Second {
+		t.Fatalf("lazyTimeout = %v, want 3s", custom.lazyTimeout)
 	}
 }

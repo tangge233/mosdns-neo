@@ -7,6 +7,10 @@
     size: 40960             # 最大条目数，默认 1024，内部按分片精确分配总容量
     algorithm: sieve        # 淘汰算法：sieve（默认） | clock | wtinylfu
     lazy_cache_ttl: 86400   # 记录 TTL 过期后的额外惰性缓存时长（秒），0 或未设置表示关闭
+    lazy_update_qps: 20      # 后台惰性刷新速率上限（次/秒），默认 20，显式设为 0 可关闭后台刷新
+    lazy_update_concurrent: 16 # 后台惰性刷新最大并发数，默认 16，范围 [1, 64]
+    lazy_update_retry_interval: 30 # 刷新失败后同一键的冷却时间（秒），默认 30
+    lazy_max_retry: 3       # 同一键连续后台刷新失败次数上限，默认 3，耗尽后令缓存槽过期
     dump_file: cache.dump   # 可选，持久化文件
     dump_interval: 600      # 自动 dump 间隔（秒），默认 600
 ```
@@ -21,7 +25,7 @@
   - `SERVFAIL`：固定 5 秒。
   - 其他响应码：不缓存。
   - 实际记录 TTL 和缓存保留时间最多被截断到 10 年，与 dump 的安全校验上限一致。
-- 当 `lazy_cache_ttl > 0` 时，它表示**记录 TTL 过期后额外保留的时间**（不是缓存总寿命）：缓存槽位的保留时间为 `记录 TTL + lazy_cache_ttl`，适用于所有可缓存响应（包括 `NXDOMAIN`、`SERVFAIL` 和空回答的 `NOERROR`）。命中过期条目时返回旧响应，并将响应 TTL 改为 5 秒，同时在后台按缓存键去重刷新，刷新超时为 5 秒。同一个缓存键同时只允许一个刷新任务，全局最多有 64 个刷新任务并发执行。达到全局上限时，本次命中仍返回旧响应，但不启动新的刷新，等待后续查询再触发；关闭时会取消并等待正在执行的刷新任务。
+- 当 `lazy_cache_ttl > 0` 时，它表示**记录 TTL 过期后额外保留的时间**（不是缓存总寿命）：缓存槽位的保留时间为 `记录 TTL + lazy_cache_ttl`，适用于所有可缓存响应（包括 `NXDOMAIN`、`SERVFAIL` 和空回答的 `NOERROR`）。命中过期条目时返回旧响应，并将响应 TTL 改为 5 秒，同时在后台按缓存键去重刷新，刷新超时取顶层 `query_timeout`（默认 10 秒）。为避免大量过期条目同时刷新冲垮上游，后台刷新受三重限制：按 `lazy_update_qps` 限速（默认 20 次/秒，显式 `0` 表示完全关闭后台刷新，仅返回旧响应）、按 `lazy_update_concurrent` 限制并发（默认 16，上限 64）、按 `lazy_update_retry_interval` 对失败键冷却（默认 30 秒，避免故障期间反复重试），并按 `lazy_max_retry` 限制同一键连续失败次数（默认 3）。冷却期内被跳过的命中仍返回旧响应；连续失败达到 `lazy_max_retry` 时会直接令该缓存槽过期，后续查询按普通缓存未命中走前台回源，不再为该键启动后台刷新；前台成功写回新响应会重置失败计数。关闭时会取消并等待正在执行的刷新任务。
 - 常规命中会按存储时间递减记录 TTL。
 - 命中后仍会执行后续规则链。**因此常见写法是在 cache 之后检查 `has_resp` 并执行 `accept`**，否则后续 forward 会再次查询：
 
@@ -44,7 +48,7 @@
 - 读取过期条目按 miss 处理；后台每 10 秒每个分片增量扫描最多 1024 个槽位回收过期条目。容量淘汰严格按所选算法进行，不保证在淘汰前全局扫描所有已过期条目；被策略选中的过期条目也可能直接淘汰。
 - 配置 `dump_file` 时，启动会加载 dump 文件。每隔 `dump_interval` 秒，在至少 1024 个键发生变化时自动执行 dump。退出时总是执行 dump（会等待正在执行的 lazy 刷新取消或完成）。dump 文件采用 gzip 压缩的 Protocol Buffers（Protobuf）格式，文件头标记为 `mosdns_neo_cache_v3`。写入时先写入同目录临时文件，再进行原子重命名。
 - 读取 dump 时校验过期时间范围（拒绝负数、超过当前时间 10 年的值），已过期条目会被跳过；所有块校验成功后才提交到缓存，加载失败不会留下部分数据。dump 不持久化算法内部状态（窗口/SLRU 分段、访问位、频率草图），重启后按加载时的 `put` 顺序重建当前 `algorithm` 的状态；旧版本中缓存保留时间早于记录过期时间的条目会在加载时按缓存保留时间截断。
-- `lazy_cache_ttl` 与 `dump_interval` 的上限均为 `315360000` 秒（10 年）；`lazy_cache_ttl` 不能为负数，超过上限会在启动时报错。
+- `lazy_cache_ttl` 与 `dump_interval` 的上限均为 `315360000` 秒（10 年）；`lazy_cache_ttl` 不能为负数，超过上限会在启动时报错。`lazy_update_qps` 须为 `>= 0` 的有限数；`lazy_update_concurrent` 须在 `[1, 64]`；`lazy_update_retry_interval` 须在 `[1, 3600]`；`lazy_max_retry` 须在 `[1, 100]`，非法值会在启动时报错。
 - 快速配置：`cache [size]`。该方式使用默认 `sieve` 算法，不注册指标和 API，也不支持惰性缓存与 dump。
 
 **API**（仅在配置为具名插件时提供）：
@@ -55,4 +59,4 @@
 | `GET /plugins/<tag>/dump` | 下载当前缓存 dump 文件，类型为 `application/octet-stream`。 |
 | `POST /plugins/<tag>/load_dump` | 上传 dump 文件并载入缓存。请求体上限 128 MiB。解压后数据上限为 512 MiB，最多 1,048,576 条；校验失败时不会部分载入。 |
 
-**指标**：`mosdns_neo_cache_query_total`、`mosdns_neo_cache_hit_total`、`mosdns_neo_cache_lazy_hit_total`、`mosdns_neo_cache_size_current`。标签为 `tag`。
+**指标**：`mosdns_neo_cache_query_total`、`mosdns_neo_cache_hit_total`、`mosdns_neo_cache_lazy_hit_total`、`mosdns_neo_cache_lazy_update_total`、`mosdns_neo_cache_lazy_update_err_total`、`mosdns_neo_cache_lazy_update_exhausted_total`、`mosdns_neo_cache_lazy_update_skipped_total`、`mosdns_neo_cache_size_current`。标签为 `tag`。`lazy_update_skipped_total` 计数因限速、冷却或并发上限而未启动的后台刷新，`lazy_update_exhausted_total` 计数因达到 `lazy_max_retry` 而被过期的缓存槽，可用于观察后台刷新是否被抑制。

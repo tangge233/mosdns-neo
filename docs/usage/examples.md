@@ -151,7 +151,7 @@ plugins:
 
 1. **配置严格模式**：顶层配置和插件 `args` 中出现未知字段都会导致启动失败。
 2. **插件顺序**：引用型插件（`sequence` 中的 `$tag`、`fallback` 的 `primary` 与 `secondary`、`domain_set` 与 `ip_set` 的 `sets`、服务端的 `entry`、`forward` 的 `bootstrap_exec` 等）必须在引用之前定义。`include` 中的文件先于主文件加载。
-3. **全局超时**：入口查询固定使用 5 秒超时。`forward` 的单次查询也受 5 秒约束。`cache` 的惰性刷新独立使用 5 秒超时。
+3. **全局超时**：入口查询、`forward` 单次转发与 `cache` 惰性刷新共用顶层 `query_timeout`（默认 10 秒，可通过配置调整，范围 1~300 秒）。`cache` 的惰性刷新另受 `lazy_update_qps`（默认 20 次/秒）、`lazy_update_concurrent`（默认 16）与失败冷却 `lazy_update_retry_interval`（默认 30 秒）、连续失败上限 `lazy_max_retry`（默认 3，耗尽后令该缓存槽过期走前台回源）约束。
 4. **缓存与后续规则**：`cache` 命中后仍会执行后续规则，必须显式安排 `has_resp` 匹配后接 `accept`。
 5. **快速执行器与插件类型区分**：`black_hole`、`ttl`、`debug_print`、`drop_resp`、`query_summary`、`metrics_collector`、`forward_edns0opt`、`prefer_ipv4` 与 `prefer_ipv6` 以及 `mark` 没有独立的 `type` 注册，只能在 `sequence` 中内联使用。`rate_limiter` 只能作为具名插件定义，并通过 `$tag` 作为匹配器引用。
 6. **平台差异**：`so_mark` 和 `bind_to_device` 仅在 Linux 上生效。

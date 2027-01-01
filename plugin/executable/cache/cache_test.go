@@ -35,6 +35,7 @@ import (
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
+	"golang.org/x/time/rate"
 )
 
 func mustNewCache(t *testing.T, args *Args) *Cache {
@@ -712,7 +713,13 @@ func TestCacheExecHitLazyUpstreamOPT(t *testing.T) {
 }
 
 func TestLazyUpdateInflightLimit(t *testing.T) {
-	c := &Cache{}
+	c := mustNewCache(t, &Args{
+		Size:                 1024,
+		LazyCacheTTL:         60,
+		LazyUpdateQPS:        ptrFloat(1000),
+		LazyUpdateConcurrent: maxConcurrentLazyUpdates,
+	})
+	c.lazyLimiter = rate.NewLimiter(rate.Inf, maxConcurrentLazyUpdates)
 	for i := 0; i < maxConcurrentLazyUpdates; i++ {
 		k := strconv.Itoa(i)
 		if !c.beginLazyUpdate(k) {
@@ -730,7 +737,13 @@ func TestLazyUpdateInflightLimit(t *testing.T) {
 		t.Fatal("lazy update slot was not released")
 	}
 	c.endLazyUpdate("overflow")
+	for i := 0; i < maxConcurrentLazyUpdates; i++ {
+		if i != 17 {
+			c.endLazyUpdate(strconv.Itoa(i))
+		}
+	}
 }
+
 func TestWriteDumpUsesStandardGzipHeader(t *testing.T) {
 	c := mustNewCache(t, &Args{Size: 1024})
 	defer c.Close()

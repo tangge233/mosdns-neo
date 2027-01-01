@@ -38,11 +38,13 @@ import (
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/tangge233/mosdns-neo/coremain"
+	pkgcache "github.com/tangge233/mosdns-neo/pkg/cache"
 	"github.com/tangge233/mosdns-neo/pkg/pool"
 	"github.com/tangge233/mosdns-neo/pkg/query_context"
 	"github.com/tangge233/mosdns-neo/pkg/utils"
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -56,10 +58,6 @@ func init() {
 }
 
 const (
-	defaultLazyUpdateTimeout = time.Second * 5
-	expiredMsgTtl            = 5
-	maxConcurrentLazyUpdates = 64
-
 	minimumChangesToDump   = 1024
 	dumpHeader             = "mosdns_neo_cache_v3"
 	dumpBlockSize          = 128
@@ -79,6 +77,18 @@ type Args struct {
 	DumpFile     string `yaml:"dump_file"`
 	DumpInterval int    `yaml:"dump_interval"`
 	Algorithm    string `yaml:"algorithm"` // sieve (default) | clock | wtinylfu
+	// LazyUpdateQPS caps how many background refreshes may start per second.
+	// Zero disables background refreshes while still serving stale responses.
+	LazyUpdateQPS *float64 `yaml:"lazy_update_qps"`
+	// LazyUpdateConcurrent caps simultaneous background refreshes.
+	LazyUpdateConcurrent int `yaml:"lazy_update_concurrent"`
+	// LazyRetryInterval is the cooldown in seconds before retrying a key whose
+	// last background refresh failed.
+	LazyRetryInterval int `yaml:"lazy_update_retry_interval"`
+	// LazyMaxRetry limits consecutive failed background refreshes per key.
+	// Once exhausted, the cache slot expires so the next query goes upstream
+	// through the normal foreground path.
+	LazyMaxRetry int `yaml:"lazy_max_retry"`
 }
 
 func (a *Args) init() {
@@ -90,6 +100,7 @@ func (a *Args) init() {
 	if a.Algorithm == "" {
 		a.Algorithm = "sieve"
 	}
+	initLazyArgs(a)
 }
 
 func (a *Args) validate() error {
@@ -105,7 +116,7 @@ func (a *Args) validate() error {
 	if _, err := parseEvictionKind(a.Algorithm); err != nil {
 		return err
 	}
-	return nil
+	return validateLazyArgs(a)
 }
 
 type Cache struct {
@@ -119,13 +130,21 @@ type Cache struct {
 	dumpWG      sync.WaitGroup
 	updatedKey  atomic.Uint64
 
-	lazyMu       sync.Mutex
-	lazyInflight map[string]struct{}
-	lazyClosing  bool
-	lazyCtx      context.Context
-	lazyCancel   context.CancelFunc
-	lazyWG       sync.WaitGroup
+	lazyMu             sync.Mutex
+	lazyInflight       map[string]struct{}
+	lazyClosing        bool
+	lazyCtx            context.Context
+	lazyCancel         context.CancelFunc
+	lazyWG             sync.WaitGroup
+	lazyTimeout        time.Duration
+	lazyMaxConcurrent  int
+	lazyLimiter        *rate.Limiter
+	lazyCooldown       *pkgcache.Cache[lazyKey, lazyFailureState]
+	lazyRetryInterval  time.Duration
+	lazyMaxRetry       int
+	lazyUpdateDisabled bool
 
+	lazyMetrics
 	queryTotal   prometheus.Counter
 	hitTotal     prometheus.Counter
 	lazyHitTotal prometheus.Counter
@@ -134,8 +153,9 @@ type Cache struct {
 
 func Init(bp *coremain.BP, args any) (any, error) {
 	c, err := NewCache(args.(*Args), Opts{
-		Logger:     bp.L(),
-		MetricsTag: bp.Tag(),
+		Logger:       bp.L(),
+		MetricsTag:   bp.Tag(),
+		QueryTimeout: bp.M().QueryTimeout(),
 	})
 	if err != nil {
 		return nil, err
@@ -165,8 +185,9 @@ func quickSetupCache(bq sequence.BQ, s string) (any, error) {
 }
 
 type Opts struct {
-	Logger     *zap.Logger
-	MetricsTag string
+	Logger       *zap.Logger
+	MetricsTag   string
+	QueryTimeout time.Duration
 }
 
 func NewCache(args *Args, opts Opts) (*Cache, error) {
@@ -186,14 +207,32 @@ func NewCache(args *Args, opts Opts) (*Cache, error) {
 
 	backend := newStore(args.Size, 0, kind)
 	lazyCtx, lazyCancel := context.WithCancel(context.Background())
+	lazyTimeout := opts.QueryTimeout
+	if lazyTimeout <= 0 {
+		lazyTimeout = defaultLazyUpdateTimeout
+	}
+	lazyUpdateQPS := *args.LazyUpdateQPS
+	var lazyLimiter *rate.Limiter
+	if lazyUpdateQPS > 0 {
+		lazyLimiter = rate.NewLimiter(rate.Limit(lazyUpdateQPS), args.LazyUpdateConcurrent)
+	}
 	lb := map[string]string{"tag": opts.MetricsTag}
 	p := &Cache{
-		args:        args,
-		logger:      logger,
-		backend:     backend,
-		closeNotify: make(chan struct{}),
-		lazyCtx:     lazyCtx,
-		lazyCancel:  lazyCancel,
+		args:               args,
+		logger:             logger,
+		backend:            backend,
+		closeNotify:        make(chan struct{}),
+		lazyCtx:            lazyCtx,
+		lazyCancel:         lazyCancel,
+		lazyInflight:       make(map[string]struct{}),
+		lazyTimeout:        lazyTimeout,
+		lazyMaxConcurrent:  args.LazyUpdateConcurrent,
+		lazyLimiter:        lazyLimiter,
+		lazyCooldown:       pkgcache.New[lazyKey, lazyFailureState](pkgcache.Opts{Size: lazyCooldownSize}),
+		lazyRetryInterval:  time.Duration(args.LazyRetryInterval) * time.Second,
+		lazyMaxRetry:       args.LazyMaxRetry,
+		lazyUpdateDisabled: lazyUpdateQPS <= 0,
+		lazyMetrics:        newLazyMetrics(lb),
 
 		queryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "query_total",
@@ -228,7 +267,10 @@ func NewCache(args *Args, opts Opts) (*Cache, error) {
 }
 
 func (c *Cache) RegMetricsTo(r prometheus.Registerer) error {
-	for _, collector := range [...]prometheus.Collector{c.queryTotal, c.hitTotal, c.lazyHitTotal, c.size} {
+	collectors := append([]prometheus.Collector{
+		c.queryTotal, c.hitTotal, c.lazyHitTotal, c.size,
+	}, c.lazyMetrics.collectors()...)
+	for _, collector := range collectors {
 		if err := r.Register(collector); err != nil {
 			return err
 		}
@@ -251,7 +293,9 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	it, fixedTTL, lazyHit := lookupCachedItem(msgKey, c.backend, lazyTtl, time.Now().UnixNano())
 	if lazyHit {
 		c.lazyHitTotal.Inc()
-		c.doLazyUpdate(msgKey, qCtx, next)
+		if !c.doLazyUpdate(msgKey, qCtx, next) {
+			c.skippedTotal.Inc()
+		}
 	}
 	hit := it != nil
 	var respVer uint64
@@ -277,82 +321,16 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		if r := qCtx.R(); r != nil {
 			if saveRespToCache(msgKey, r, qCtx.UpstreamOpt(), c.backend, c.args.LazyCacheTTL) {
 				c.updatedKey.Add(1)
+				c.lazyCooldown.Delete(lazyKey(msgKey))
 			}
 		}
 	}
 	return err
 }
 
-// doLazyUpdate refreshes an expired entry in the background. Concurrent
-// refreshes are deduplicated per key and capped to avoid an upstream storm when
-// many entries expire at once.
-func (c *Cache) beginLazyUpdate(inflightKey string) bool {
-	c.lazyMu.Lock()
-	defer c.lazyMu.Unlock()
-	if c.lazyClosing {
-		return false
-	}
-	if c.lazyInflight == nil {
-		c.lazyInflight = make(map[string]struct{})
-	}
-	if _, exists := c.lazyInflight[inflightKey]; exists || len(c.lazyInflight) >= maxConcurrentLazyUpdates {
-		return false
-	}
-	c.lazyInflight[inflightKey] = struct{}{}
-	c.lazyWG.Add(1)
-	return true
-}
-
-func (c *Cache) endLazyUpdate(inflightKey string) {
-	c.lazyMu.Lock()
-	delete(c.lazyInflight, inflightKey)
-	c.lazyMu.Unlock()
-	c.lazyWG.Done()
-}
-
-func (c *Cache) doLazyUpdate(msgKey []byte, qCtx *query_context.Context, next sequence.ChainWalker) {
-	inflightKey := string(msgKey)
-	if !c.beginLazyUpdate(inflightKey) {
-		return
-	}
-
-	keyCopy := append([]byte(nil), msgKey...)
-	qCtxCopy := qCtx.Copy()
-	go func() {
-		defer c.endLazyUpdate(inflightKey)
-
-		c.logger.Debug("start lazy cache update", qCtxCopy.InfoField())
-		parent := c.lazyCtx
-		if parent == nil {
-			parent = context.Background()
-		}
-		ctx, cancel := context.WithTimeout(parent, defaultLazyUpdateTimeout)
-		defer cancel()
-
-		err := next.ExecNext(ctx, qCtxCopy)
-		if err != nil {
-			c.logger.Warn("failed to update lazy cache", qCtxCopy.InfoField(), zap.Error(err))
-		}
-
-		r := qCtxCopy.R()
-		if r != nil {
-			if saveRespToCache(keyCopy, r, qCtxCopy.UpstreamOpt(), c.backend, c.args.LazyCacheTTL) {
-				c.updatedKey.Add(1)
-			}
-		}
-		c.logger.Debug("lazy cache updated", qCtxCopy.InfoField())
-	}()
-}
-
 func (c *Cache) Close() error {
 	c.closeOnce.Do(func() {
-		c.lazyMu.Lock()
-		c.lazyClosing = true
-		c.lazyMu.Unlock()
-		close(c.closeNotify)
-		if c.lazyCancel != nil {
-			c.lazyCancel()
-		}
+		c.stopLazy()
 		c.dumpWG.Wait()
 		c.lazyWG.Wait()
 		if err := c.dumpCache(); err != nil {
@@ -366,13 +344,7 @@ func (c *Cache) Close() error {
 // initialization fails after NewCache has already started them.
 func (c *Cache) abort() {
 	c.closeOnce.Do(func() {
-		c.lazyMu.Lock()
-		c.lazyClosing = true
-		c.lazyMu.Unlock()
-		close(c.closeNotify)
-		if c.lazyCancel != nil {
-			c.lazyCancel()
-		}
+		c.stopLazy()
 		c.dumpWG.Wait()
 		c.lazyWG.Wait()
 	})

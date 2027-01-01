@@ -167,6 +167,67 @@ func TestCacheShardRandomizedDelete(t *testing.T) {
 	}
 }
 
+func TestCacheDelete(t *testing.T) {
+	now := int64(time.Second)
+	c := New[testKey, int](Opts{Size: 128, CleanerInterval: time.Hour})
+	defer c.Close()
+	c.now = func() int64 { return now }
+	exp := time.Unix(0, now+int64(time.Hour))
+
+	c.Store(testKey(1), 11, exp)
+	c.Store(testKey(2), 22, exp)
+	c.Delete(testKey(1))
+	c.Delete(testKey(999)) // missing key is a no-op
+	if _, _, ok := c.Get(testKey(1)); ok {
+		t.Fatal("deleted key still found")
+	}
+	if v, _, ok := c.Get(testKey(2)); !ok || v != 22 {
+		t.Fatalf("key 2 = (%d, %v), want (22, true)", v, ok)
+	}
+	if got := c.Len(); got != 1 {
+		t.Fatalf("Len() = %d, want 1", got)
+	}
+}
+
+func TestCacheDeleteCollisionAndConcurrent(t *testing.T) {
+	n := int64(time.Second)
+	c := New[testKey, int](Opts{Size: 512, CleanerInterval: time.Hour})
+	defer c.Close()
+	c.now = func() int64 { return n }
+	exp := time.Unix(0, n+int64(time.Hour))
+
+	// Keys 0, 1024, 2048, 3072 share the same home slot in a 64-shard cache.
+	for _, k := range []testKey{0, 1024, 2048, 3072} {
+		c.Store(k, int(k), exp)
+	}
+	c.Delete(testKey(1024))
+	if _, _, ok := c.Get(testKey(1024)); ok {
+		t.Fatal("deleted colliding key still found")
+	}
+	for _, k := range []testKey{0, 2048, 3072} {
+		if v, _, ok := c.Get(k); !ok || v != int(k) {
+			t.Fatalf("key %d = (%d, %v), want (%d, true)", k, v, ok, k)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				k := testKey(w*200 + i)
+				c.Store(k, i, exp)
+				_, _, _ = c.Get(k)
+				if i%3 == 0 {
+					c.Delete(k)
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+}
+
 func BenchmarkCacheGetAndStore(b *testing.B) {
 	now := int64(time.Second)
 	c := New[testKey, int](Opts{Size: 4096, CleanerInterval: time.Hour})
