@@ -28,10 +28,9 @@ import (
 )
 
 const (
-	maxStoreShards       = 64
-	storeGCBudget        = 1024
-	storeEvictSampleSize = 32
-	defaultStoreGCInt    = 10 * time.Second
+	maxStoreShards    = 64
+	storeGCBudget     = 1024
+	defaultStoreGCInt = 10 * time.Second
 )
 
 var keySeed = maphash.MakeSeed()
@@ -46,11 +45,13 @@ func hashKey(key []byte) uint64 {
 // backward-shift deletion), so entries live in bounded memory and deletions
 // leave no tombstones behind. Items are immutable and own their key, response
 // bytes and upstream OPT bytes in a single data block, so a table slot only
-// holds a hash, a cache expiration timestamp and an item pointer.
+// holds a hash, a cache expiration timestamp and an item pointer. Eviction
+// order is maintained by the shard's configured evictionPolicy.
 type store struct {
 	shards    []storeShard
 	shardBits uint
 	total     atomic.Int64
+	kind      evictionKind
 
 	closed      atomic.Bool
 	closeNotify chan struct{}
@@ -75,11 +76,11 @@ type storeShard struct {
 	live   int
 	max    int
 	cursor int // incremental GC cursor
-	clock  int // eviction sampling cursor
+	policy evictionPolicy
 }
 
 // newStore creates a store bounded to at most maxEntries live entries.
-func newStore(maxEntries int, cleanerInterval time.Duration) *store {
+func newStore(maxEntries int, cleanerInterval time.Duration, kind evictionKind) *store {
 	if maxEntries < 1 {
 		maxEntries = 1
 	}
@@ -95,6 +96,7 @@ func newStore(maxEntries int, cleanerInterval time.Duration) *store {
 	s := &store{
 		shards:      make([]storeShard, shardCount),
 		shardBits:   uint(bits.TrailingZeros(uint(shardCount))),
+		kind:        kind,
 		closeNotify: make(chan struct{}),
 	}
 	base, rem := maxEntries/shardCount, maxEntries%shardCount
@@ -103,8 +105,10 @@ func newStore(maxEntries int, cleanerInterval time.Duration) *store {
 		if i < rem {
 			max++
 		}
-		s.shards[i].max = max
-		s.shards[i].shift = s.shardBits
+		sd := &s.shards[i]
+		sd.max = max
+		sd.shift = s.shardBits
+		sd.policy = newEvictionPolicy(kind, max)
 	}
 
 	s.wg.Add(1)
@@ -119,6 +123,24 @@ func (s *store) shardIndex(hash uint64) int {
 func (s *store) get(key []byte, now int64) (*item, bool) {
 	hash := hashKey(key)
 	sd := &s.shards[s.shardIndex(hash)]
+
+	if s.kind.hitRequiresWriteLock() {
+		sd.mu.Lock()
+		idx := sd.findLocked(key, hash)
+		if idx < 0 {
+			sd.mu.Unlock()
+			return nil, false
+		}
+		sl := sd.slots[idx]
+		if sl.exp < now {
+			sd.mu.Unlock()
+			return nil, false
+		}
+		sd.policy.touch(sl.it, hash)
+		sd.mu.Unlock()
+		return sl.it, true
+	}
+
 	sd.mu.RLock()
 	idx := sd.findLocked(key, hash)
 	if idx < 0 {
@@ -126,13 +148,13 @@ func (s *store) get(key []byte, now int64) (*item, bool) {
 		return nil, false
 	}
 	sl := sd.slots[idx]
-	it := sl.it
 	if sl.exp < now {
 		sd.mu.RUnlock()
 		return nil, false
 	}
+	it := sl.it
 	sd.mu.RUnlock()
-	it.referenced.Store(true)
+	sd.policy.touch(it, hash)
 	return it, true
 }
 
@@ -159,10 +181,10 @@ func (s *store) Flush() {
 		sd := &s.shards[i]
 		sd.mu.Lock()
 		removed += int64(sd.live)
+		sd.policy.resetLocked()
 		sd.slots = nil
 		sd.live = 0
 		sd.cursor = 0
-		sd.clock = 0
 		sd.mu.Unlock()
 	}
 	if removed != 0 {
@@ -225,14 +247,17 @@ func (s *store) gc(now int64) {
 func (s *storeShard) putLocked(it *item, key []byte, hash uint64, exp int64, now int64) int {
 	s.initSlotsLocked()
 	if idx := s.findLocked(key, hash); idx >= 0 {
+		old := s.slots[idx].it
+		s.policy.replaceLocked(old, it)
 		s.slots[idx].it = it
 		s.slots[idx].exp = exp
 		return 0
 	}
 
+	victim := s.policy.insertLocked(it, hash, s.live >= s.max)
 	delta := 0
-	if s.live >= s.max {
-		if s.evictLocked(now) {
+	if victim != nil {
+		if s.removeItemSlotLocked(victim) {
 			delta--
 		}
 	}
@@ -244,6 +269,17 @@ func (s *storeShard) putLocked(it *item, key []byte, hash uint64, exp int64, now
 	s.live++
 	delta++
 	return delta
+}
+
+func (s *storeShard) removeItemSlotLocked(it *item) bool {
+	key := it.key()
+	hash := hashKey(key)
+	idx := s.findLocked(key, hash)
+	if idx < 0 {
+		return false
+	}
+	s.removeAtLocked(idx)
+	return true
 }
 
 func (s *storeShard) initSlotsLocked() {
@@ -291,7 +327,6 @@ func (s *storeShard) growLocked() {
 	old := s.slots
 	s.slots = make([]storeSlot, len(old)*2)
 	s.cursor = 0
-	s.clock = 0
 	mask := len(s.slots) - 1
 	for _, sl := range old {
 		if sl.it == nil {
@@ -328,38 +363,6 @@ func (s *storeShard) removeAtLocked(idx int) {
 	s.live--
 }
 
-func (s *storeShard) evictLocked(now int64) bool {
-	if s.live == 0 || len(s.slots) == 0 {
-		return false
-	}
-	n := len(s.slots)
-	samples := storeEvictSampleSize
-	if samples > n {
-		samples = n
-	}
-	for i := 0; i < samples; i++ {
-		idx := s.clock
-		s.clock = (s.clock + 1) & (n - 1)
-		sl := s.slots[idx]
-		if sl.it == nil {
-			continue
-		}
-		if sl.exp < now || !sl.it.referenced.Swap(false) {
-			s.removeAtLocked(idx)
-			return true
-		}
-	}
-	for i := 0; i < n; i++ {
-		idx := s.clock
-		s.clock = (s.clock + 1) & (n - 1)
-		if s.slots[idx].it != nil {
-			s.removeAtLocked(idx)
-			return true
-		}
-	}
-	return false
-}
-
 func (s *storeShard) gc(now int64, budget int) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -376,6 +379,7 @@ func (s *storeShard) gc(now int64, budget int) int {
 		s.cursor = (s.cursor + 1) & (n - 1)
 		sl := s.slots[idx]
 		if sl.it != nil && sl.exp < now {
+			s.policy.removeLocked(sl.it)
 			s.removeAtLocked(idx)
 			removed++
 		}

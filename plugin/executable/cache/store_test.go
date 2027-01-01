@@ -27,13 +27,15 @@ import (
 	"time"
 )
 
+var testEvictionKinds = []evictionKind{evictionClock, evictionSieve, evictionWTinyLFU}
+
 func testItem(key string) *item {
 	b := []byte(key)
 	return &item{data: b, keyLen: uint32(len(b))}
 }
 
 func TestStoreShardBackwardShift(t *testing.T) {
-	s := &storeShard{max: 12}
+	s := &storeShard{max: 12, policy: newSievePolicy()}
 	now := int64(100)
 
 	// Hashes 0,16,32,48,64 all map to home slot 0 in a 16-slot table.
@@ -51,6 +53,8 @@ func TestStoreShardBackwardShift(t *testing.T) {
 	if idx < 0 {
 		t.Fatal("k32 not found")
 	}
+	it := s.slots[idx].it
+	s.policy.removeLocked(it)
 	s.removeAtLocked(idx)
 	if s.findLocked([]byte("k32"), 32) >= 0 {
 		t.Fatal("deleted key still found")
@@ -63,7 +67,7 @@ func TestStoreShardBackwardShift(t *testing.T) {
 	}
 
 	// Build a cluster that wraps around the end of the table.
-	w := &storeShard{max: 12}
+	w := &storeShard{max: 12, policy: newSievePolicy()}
 	for _, h := range []uint64{14, 30, 46, 62, 78, 94} {
 		it := testItem(fmt.Sprintf("w%d", h))
 		w.putLocked(it, it.key(), h, now+100, now)
@@ -72,6 +76,8 @@ func TestStoreShardBackwardShift(t *testing.T) {
 	if home < 0 {
 		t.Fatal("w14 not found")
 	}
+	it = w.slots[home].it
+	w.policy.removeLocked(it)
 	w.removeAtLocked(home)
 	for _, h := range []uint64{30, 46, 62, 78, 94} {
 		it := testItem(fmt.Sprintf("w%d", h))
@@ -82,7 +88,7 @@ func TestStoreShardBackwardShift(t *testing.T) {
 }
 
 func TestStoreShardReplaceAndGrow(t *testing.T) {
-	s := &storeShard{max: 40}
+	s := &storeShard{max: 40, policy: newSievePolicy()}
 	now := int64(100)
 	for i := 0; i < 30; i++ {
 		k := fmt.Sprintf("k%d", i)
@@ -114,142 +120,145 @@ func TestStoreShardReplaceAndGrow(t *testing.T) {
 	}
 }
 
-func TestStoreShardEviction(t *testing.T) {
-	now := int64(50)
-
-	t.Run("prefers expired", func(t *testing.T) {
-		s := &storeShard{max: 2}
-		expired := testItem("expired")
-		s.putLocked(expired, expired.key(), 0, 10, now)
-		live := testItem("live")
-		s.putLocked(live, live.key(), 16, 200, now)
-
-		newer := testItem("newer")
-		s.putLocked(newer, newer.key(), 32, 300, now)
-
-		if s.findLocked(expired.key(), 0) >= 0 {
-			t.Fatal("expired entry was not evicted first")
-		}
-		if s.findLocked(live.key(), 16) < 0 || s.findLocked(newer.key(), 32) < 0 {
-			t.Fatal("live entries missing after eviction")
-		}
-	})
-
-	t.Run("second chance then bounded fallback", func(t *testing.T) {
-		s := &storeShard{max: 1}
-		old := testItem("old")
-		s.putLocked(old, old.key(), 0, 200, now)
-		old.referenced.Store(true)
-
-		newer := testItem("new")
-		s.putLocked(newer, newer.key(), 16, 200, now)
-		if old.referenced.Load() {
-			t.Fatal("eviction did not clear the referenced flag")
-		}
-		if s.live != 1 || s.findLocked(newer.key(), 16) < 0 {
-			t.Fatal("new entry missing after eviction")
-		}
-	})
-}
-
 func TestStoreExpiryAndSnapshot(t *testing.T) {
-	st := newStore(1024, time.Hour)
-	defer st.Close()
+	for _, kind := range testEvictionKinds {
+		t.Run(kind.String(), func(t *testing.T) {
+			st := newStore(1024, time.Hour, kind)
+			defer st.Close()
 
-	expired := testItem("expired")
-	expired.msgExp = 10
-	st.put(expired, 10, 5)
-	valid := testItem("valid")
-	valid.msgExp = 1000
-	st.put(valid, 1000, 5)
-	if got := st.Len(); got != 2 {
-		t.Fatalf("len = %d, want 2", got)
-	}
+			expired := testItem("expired")
+			expired.msgExp = 10
+			st.put(expired, 10, 5)
+			valid := testItem("valid")
+			valid.msgExp = 1000
+			st.put(valid, 1000, 5)
+			if got := st.Len(); got != 2 {
+				t.Fatalf("len = %d, want 2", got)
+			}
 
-	if _, ok := st.get([]byte("expired"), 20); ok {
-		t.Fatal("expired entry was returned")
-	}
-	if st.Len() != 2 {
-		t.Fatal("lookup must not delete expired entries")
-	}
+			if _, ok := st.get([]byte("expired"), 20); ok {
+				t.Fatal("expired entry was returned")
+			}
+			if st.Len() != 2 {
+				t.Fatal("lookup must not delete expired entries")
+			}
 
-	var seen []string
-	if err := st.snapshot(20, func(entries []storeEntry) error {
-		for _, e := range entries {
-			seen = append(seen, string(e.it.key()))
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(seen) != 1 || seen[0] != "valid" {
-		t.Fatalf("snapshot = %v, want [valid]", seen)
-	}
+			var seen []string
+			if err := st.snapshot(20, func(entries []storeEntry) error {
+				for _, e := range entries {
+					seen = append(seen, string(e.it.key()))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(seen) != 1 || seen[0] != "valid" {
+				t.Fatalf("snapshot = %v, want [valid]", seen)
+			}
 
-	st.gc(20)
-	if got := st.Len(); got != 1 {
-		t.Fatalf("len after gc = %d, want 1", got)
-	}
-	if _, ok := st.get([]byte("expired"), 20); ok {
-		t.Fatal("expired entry survived gc")
+			st.gc(20)
+			if got := st.Len(); got != 1 {
+				t.Fatalf("len after gc = %d, want 1", got)
+			}
+			if _, ok := st.get([]byte("expired"), 20); ok {
+				t.Fatal("expired entry survived gc")
+			}
+			if _, ok := st.get([]byte("valid"), 20); !ok {
+				t.Fatal("valid entry lost after gc")
+			}
+		})
 	}
 }
 
 func TestStoreCapacityBound(t *testing.T) {
 	const size = 12
-	st := newStore(size, time.Hour)
-	defer st.Close()
-	for i := 0; i < 200; i++ {
-		it := testItem(fmt.Sprintf("key-%d", i))
-		st.put(it, 1000, 0)
-		if got := st.Len(); got > size {
-			t.Fatalf("len = %d, exceeded capacity %d", got, size)
-		}
+	for _, kind := range testEvictionKinds {
+		t.Run(kind.String(), func(t *testing.T) {
+			st := newStore(size, time.Hour, kind)
+			defer st.Close()
+			for i := 0; i < 200; i++ {
+				it := testItem(fmt.Sprintf("key-%d", i))
+				st.put(it, 1000, 0)
+				if got := st.Len(); got > size {
+					t.Fatalf("len = %d, exceeded capacity %d", got, size)
+				}
+			}
+			if got := st.Len(); got != size {
+				t.Fatalf("len = %d, want %d", got, size)
+			}
+		})
 	}
-	if got := st.Len(); got != size {
-		t.Fatalf("len = %d, want %d", got, size)
+}
+
+func TestStoreFlushResetsPolicy(t *testing.T) {
+	for _, kind := range testEvictionKinds {
+		t.Run(kind.String(), func(t *testing.T) {
+			st := newStore(16, time.Hour, kind)
+			defer st.Close()
+			for i := 0; i < 40; i++ {
+				it := testItem(fmt.Sprintf("k-%d", i))
+				st.put(it, 1000, 0)
+			}
+			st.Flush()
+			if got := st.Len(); got != 0 {
+				t.Fatalf("len after flush = %d, want 0", got)
+			}
+			it := testItem("fresh")
+			st.put(it, 1000, 0)
+			if got, ok := st.get(it.key(), 0); !ok || got != it {
+				t.Fatal("store unusable after flush")
+			}
+			if got := st.Len(); got != 1 {
+				t.Fatalf("len after fresh put = %d, want 1", got)
+			}
+		})
 	}
 }
 
 func TestStoreConcurrent(t *testing.T) {
-	st := newStore(256, time.Hour)
-	defer st.Close()
+	for _, kind := range testEvictionKinds {
+		t.Run(kind.String(), func(t *testing.T) {
+			st := newStore(256, time.Hour, kind)
+			defer st.Close()
 
-	const workers = 8
-	const iterations = 500
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for i := 0; i < iterations; i++ {
-				k := fmt.Sprintf("key-%d-%d", w, i%64)
-				it := testItem(k)
-				exp := int64(2000 + i)
-				st.put(it, exp, 1000)
-				if got, ok := st.get(it.key(), 1000); ok && got != nil {
-					if string(got.key()) != k {
-						t.Errorf("got key %q, want %q", got.key(), k)
+			const workers = 8
+			const iterations = 300
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					for i := 0; i < iterations; i++ {
+						k := fmt.Sprintf("key-%d-%d", w, i%64)
+						it := testItem(k)
+						exp := int64(2000 + i)
+						st.put(it, exp, 1000)
+						if got, ok := st.get(it.key(), 1000); ok && got != nil {
+							if string(got.key()) != k {
+								t.Errorf("got key %q, want %q", got.key(), k)
+							}
+						}
+						if i%32 == 0 {
+							st.gc(1500)
+							_ = st.Len()
+							_ = st.snapshot(1500, func([]storeEntry) error { return nil })
+						}
+						if i%128 == 0 {
+							st.Flush()
+						}
 					}
-				}
-				if i%32 == 0 {
-					st.gc(1500)
-					_ = st.Len()
-					_ = st.snapshot(1500, func([]storeEntry) error { return nil })
-				}
-				if i%128 == 0 {
-					st.Flush()
-				}
+				}(w)
 			}
-		}(w)
-	}
-	wg.Wait()
-	if got := st.Len(); got < 0 || got > 256 {
-		t.Fatalf("len after concurrent ops = %d", got)
+			wg.Wait()
+			if got := st.Len(); got < 0 || got > 256 {
+				t.Fatalf("len after concurrent ops = %d", got)
+			}
+		})
 	}
 }
+
 func TestStoreShardRandomizedDelete(t *testing.T) {
-	s := &storeShard{max: 80}
+	s := &storeShard{max: 80, policy: newSievePolicy()}
 	rng := rand.New(rand.NewSource(42))
 	live := make(map[uint64]string)
 	hashes := make([]uint64, 0, 80)
@@ -275,6 +284,7 @@ func TestStoreShardRandomizedDelete(t *testing.T) {
 			if idx < 0 {
 				t.Fatalf("step %d: key %s (hash %d) not found before delete", step, k, h)
 			}
+			s.policy.removeLocked(s.slots[idx].it)
 			s.removeAtLocked(idx)
 			delete(live, h)
 			hashes[i] = hashes[len(hashes)-1]

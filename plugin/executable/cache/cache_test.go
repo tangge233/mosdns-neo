@@ -37,6 +37,16 @@ import (
 	"github.com/tangge233/mosdns-neo/plugin/executable/sequence"
 )
 
+func mustNewCache(t *testing.T, args *Args) *Cache {
+	t.Helper()
+	c, err := NewCache(args, Opts{})
+	if err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
 func mustMsgKey(t *testing.T, qCtx *query_context.Context) string {
 	t.Helper()
 	keyBytes, buf, ok := getMsgKey(qCtx)
@@ -56,7 +66,7 @@ func storeItem(key string, it *item, exp time.Time, backend *store) {
 }
 
 func Test_cachePlugin_Dump(t *testing.T) {
-	c := NewCache(&Args{Size: 16 * dumpBlockSize}, Opts{}) // Big enough to create dump fragments.
+	c := mustNewCache(t, &Args{Size: 16 * dumpBlockSize}) // Big enough to create dump fragments.
 
 	resp := new(dns.Msg)
 	resp.SetQuestion("test.", dns.TypeA)
@@ -111,7 +121,7 @@ func newCacheTestContext(do bool, clientECS, effectiveECS string) *query_context
 }
 
 func Test_cachePlugin_DumpPreservesStoredTime(t *testing.T) {
-	c := NewCache(&Args{Size: 1024}, Opts{})
+	c := mustNewCache(t, &Args{Size: 1024})
 	resp := new(dns.Msg)
 	resp.SetQuestion("example.com.", dns.TypeA)
 	resp.Response = true
@@ -164,7 +174,7 @@ func TestGetMsgKey_EDNSIsolation(t *testing.T) {
 }
 
 func TestCachedResponseRestoresUpstreamOPT(t *testing.T) {
-	c := NewCache(&Args{Size: 16}, Opts{})
+	c := mustNewCache(t, &Args{Size: 16})
 	defer c.Close()
 
 	resp := new(dns.Msg)
@@ -459,7 +469,7 @@ func TestItemExtendedRcode(t *testing.T) {
 }
 
 func TestCacheExecHitKeepsPackedResponse(t *testing.T) {
-	c := NewCache(&Args{Size: 1024}, Opts{})
+	c := mustNewCache(t, &Args{Size: 1024})
 	defer c.Close()
 
 	seedCtx := newCacheTestContext(false, "", "")
@@ -513,7 +523,7 @@ func TestCacheExecHitKeepsPackedResponse(t *testing.T) {
 }
 
 func TestCacheExecReplacementIsSaved(t *testing.T) {
-	c := NewCache(&Args{Size: 1024}, Opts{})
+	c := mustNewCache(t, &Args{Size: 1024})
 	defer c.Close()
 
 	seedCtx := newCacheTestContext(false, "", "")
@@ -560,7 +570,7 @@ func TestCacheExecReplacementIsSaved(t *testing.T) {
 }
 
 func TestDumpPreservesExtendedRcodeAndOPT(t *testing.T) {
-	c := NewCache(&Args{Size: 1024}, Opts{})
+	c := mustNewCache(t, &Args{Size: 1024})
 	defer c.Close()
 
 	resp, upstreamOpt := newWireTestResponse(t)
@@ -655,7 +665,7 @@ func TestItemConcurrentWireAndUnpack(t *testing.T) {
 	}
 }
 func TestCacheExecHitLazyUpstreamOPT(t *testing.T) {
-	c := NewCache(&Args{Size: 1024}, Opts{})
+	c := mustNewCache(t, &Args{Size: 1024})
 	defer c.Close()
 
 	seedCtx := newCacheTestContext(false, "", "")
@@ -722,7 +732,7 @@ func TestLazyUpdateInflightLimit(t *testing.T) {
 	c.endLazyUpdate("overflow")
 }
 func TestWriteDumpUsesStandardGzipHeader(t *testing.T) {
-	c := NewCache(&Args{Size: 1024}, Opts{})
+	c := mustNewCache(t, &Args{Size: 1024})
 	defer c.Close()
 	resp, upstreamOpt := newWireTestResponse(t)
 	now := time.Now()

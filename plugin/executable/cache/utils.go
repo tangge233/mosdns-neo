@@ -154,7 +154,14 @@ type item struct {
 	ttlCount   uint16
 	upperRcode byte // EDNS extended RCODE bits >> 4, stored outside the OPT
 
+	// referenced is the CLOCK reference bit or the SIEVE visited bit.
 	referenced atomic.Bool
+
+	// evictPrev/evictNext and evictState are intrusive eviction metadata
+	// protected by the owning store shard lock.
+	evictPrev  *item
+	evictNext  *item
+	evictState uint8
 }
 
 var _ query_context.PackedResponse = (*item)(nil)

@@ -68,6 +68,7 @@ const (
 	maxDumpDecompressed    = 512 << 20
 	maxDumpEntries         = 1 << 20
 	maxDumpExpiration      = time.Hour * 24 * 365 * 10
+	maxCacheTTLSeconds     = int64(maxDumpExpiration / time.Second)
 )
 
 var _ sequence.RecursiveExecutable = (*Cache)(nil)
@@ -77,6 +78,7 @@ type Args struct {
 	LazyCacheTTL int    `yaml:"lazy_cache_ttl"`
 	DumpFile     string `yaml:"dump_file"`
 	DumpInterval int    `yaml:"dump_interval"`
+	Algorithm    string `yaml:"algorithm"` // sieve (default) | clock | wtinylfu
 }
 
 func (a *Args) init() {
@@ -85,6 +87,25 @@ func (a *Args) init() {
 		a.Size = 1024
 	}
 	utils.SetDefaultUnsignNum(&a.DumpInterval, 600)
+	if a.Algorithm == "" {
+		a.Algorithm = "sieve"
+	}
+}
+
+func (a *Args) validate() error {
+	if a.LazyCacheTTL < 0 {
+		return fmt.Errorf("invalid lazy_cache_ttl %d: must be >= 0", a.LazyCacheTTL)
+	}
+	if int64(a.LazyCacheTTL) > maxCacheTTLSeconds {
+		return fmt.Errorf("invalid lazy_cache_ttl %d: must be <= %d", a.LazyCacheTTL, maxCacheTTLSeconds)
+	}
+	if int64(a.DumpInterval) > maxCacheTTLSeconds {
+		return fmt.Errorf("invalid dump_interval %d: must be <= %d", a.DumpInterval, maxCacheTTLSeconds)
+	}
+	if _, err := parseEvictionKind(a.Algorithm); err != nil {
+		return err
+	}
+	return nil
 }
 
 type Cache struct {
@@ -100,6 +121,10 @@ type Cache struct {
 
 	lazyMu       sync.Mutex
 	lazyInflight map[string]struct{}
+	lazyClosing  bool
+	lazyCtx      context.Context
+	lazyCancel   context.CancelFunc
+	lazyWG       sync.WaitGroup
 
 	queryTotal   prometheus.Counter
 	hitTotal     prometheus.Counter
@@ -108,10 +133,13 @@ type Cache struct {
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	c := NewCache(args.(*Args), Opts{
+	c, err := NewCache(args.(*Args), Opts{
 		Logger:     bp.L(),
 		MetricsTag: bp.Tag(),
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	if err := c.RegMetricsTo(prometheus.WrapRegistererWithPrefix(PluginType+"_", bp.M().GetMetricsReg())); err != nil {
 		c.abort()
@@ -133,7 +161,7 @@ func quickSetupCache(bq sequence.BQ, s string) (any, error) {
 		size = i
 	}
 	// Don't register metrics in quick setup.
-	return NewCache(&Args{Size: size}, Opts{Logger: bq.L()}), nil
+	return NewCache(&Args{Size: size}, Opts{Logger: bq.L()})
 }
 
 type Opts struct {
@@ -141,21 +169,31 @@ type Opts struct {
 	MetricsTag string
 }
 
-func NewCache(args *Args, opts Opts) *Cache {
+func NewCache(args *Args, opts Opts) (*Cache, error) {
 	args.init()
+	if err := args.validate(); err != nil {
+		return nil, err
+	}
+	kind, err := parseEvictionKind(args.Algorithm)
+	if err != nil {
+		return nil, err
+	}
 
 	logger := opts.Logger
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 
-	backend := newStore(args.Size, 0)
+	backend := newStore(args.Size, 0, kind)
+	lazyCtx, lazyCancel := context.WithCancel(context.Background())
 	lb := map[string]string{"tag": opts.MetricsTag}
 	p := &Cache{
 		args:        args,
 		logger:      logger,
 		backend:     backend,
 		closeNotify: make(chan struct{}),
+		lazyCtx:     lazyCtx,
+		lazyCancel:  lazyCancel,
 
 		queryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "query_total",
@@ -186,7 +224,7 @@ func NewCache(args *Args, opts Opts) *Cache {
 	}
 	p.startDumpLoop()
 
-	return p
+	return p, nil
 }
 
 func (c *Cache) RegMetricsTo(r prometheus.Registerer) error {
