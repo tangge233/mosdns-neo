@@ -9,7 +9,7 @@
 - 通用组件：`pkg/`（cache、matcher、server、upstream、transport、dnsutils、query_context 等）。
 - 插件：`plugin/{data_provider,matcher,executable,server}/`，以及 `plugin/mark`。
 - 使用文档：`docs/usage/`；安全策略：`SECURITY.md`；发布说明由 `cliff.toml` 根据提交历史生成。
-- 运行环境：Go 1.26（`go.mod` 的 `go 1.26.0`），发布构建使用 `CGO_ENABLED=0`，需兼容 Linux、Darwin、FreeBSD、Windows 及多架构交叉编译（见 `release.py`）。
+- 运行环境：Go 1.27（`go.mod` 的 `go 1.27.5`），发布构建使用 `CGO_ENABLED=0`，需兼容 Linux、Darwin、FreeBSD、Windows 及多架构交叉编译（见 `release.py`）。
 
 ## 常用命令
 
@@ -92,7 +92,7 @@ govulncheck ./...                # 依赖变更后执行
 1. 是否有必要：优先标准库或仓库已有依赖；不接受功能重叠、仅用一两个小函数却引入大依赖树的库。
 2. 许可证：必须与 GPLv3 兼容；拒绝许可不明、AGPL 或附加限制性条款的依赖。
 3. 安全与维护：检查最近发布/提交、维护活跃度、已知 CVE（`govulncheck ./...`）、是否废弃；升级时修复的漏洞写入提交说明。
-4. 构建影响：保持 `CGO_ENABLED=0` 可构建，检查传递依赖数量、二进制体积、Go 1.26 兼容性以及对 `release.py` 各 GOOS/GOARCH 交叉编译的影响。
+4. 构建影响：保持 `CGO_ENABLED=0` 可构建，检查传递依赖数量、二进制体积、Go 1.27 兼容性以及对 `release.py` 各 GOOS/GOARCH 交叉编译的影响。
 5. 模块卫生：使用 `go mod tidy` 更新 `go.mod`/`go.sum`，禁止手改 `go.sum`；非必要不新增 `replace`，已有例外需在提交说明中解释来源与安全性。
 6. 提交隔离：依赖变更使用独立提交（`chore(deps): ...` / `build(deps): ...`），不与功能修复混在一起；相关安全修复可单独说明。
 
