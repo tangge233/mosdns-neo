@@ -7,4 +7,5 @@ mosdns-neo 直接面向网络流量，实际安全性取决于部署方式。建
 - **公网服务启用 TLS（传输层安全）**：`tcp_server` 和 `http_server` 使用 TLS 时必须同时配置 `cert` 与 `key`，`quic_server` 必须配置证书。协议与参数详见 [服务端插件](./servers.md)。不要依赖明文协议承载公网 DNS。
 - **最小权限运行**：`SO_MARK` 和 `SO_BINDTODEVICE` 等 Linux 集成项可能需要 root 权限或相应能力（例如 `CAP_NET_ADMIN`）。不需要时，请以普通用户运行，只授予实际需要的能力。
 - **保护配置与证书**：配置文件可能包含上游地址、SOCKS5 凭据、证书路径等敏感信息。建议限制文件权限（例如 `0600`），并妥善保管私钥。
+- **远程规则下载**：`dynamic_domain_set` 会向配置中的 URL 发起出站请求。只配置可信来源；URL 中可能包含访问令牌，虽然日志与错误信息不会输出完整 URL，仍应限制配置文件权限。单个响应体上限 16 MiB、单次请求超时默认 30 秒、最多跟随 5 次重定向且禁止 HTTPS 降级到 HTTP。
 - **及时更新**：关注 [Releases](https://github.com/tangge233/mosdns-neo/releases) 与安全公告，并升级到最新版本。漏洞报告流程见仓库中的 [SECURITY.md](../../SECURITY.md)。

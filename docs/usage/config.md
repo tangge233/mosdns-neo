@@ -41,6 +41,7 @@ plugins:               # 插件列表，按声明顺序初始化
 | type | 类别 | 说明 |
 | --- | --- | --- |
 | `domain_set` | 数据集合 | 域名集合 |
+| `dynamic_domain_set` | 数据集合 | 远程 AdGuard DNS 规则域名集合，支持定时刷新 |
 | `ip_set` | 数据集合 | IP 地址与无类别域间路由（CIDR）网段集合 |
 | `forward` | 执行器 | 上游转发，同时提供 `sequence` 快速配置 |
 | `cache` | 执行器 | DNS 缓存，同时提供 `sequence` 快速配置 |

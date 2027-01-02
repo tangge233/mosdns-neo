@@ -20,6 +20,35 @@
 
 默认匹配类型为 `domain`，即匹配该域名及其子域名，并包含域名自身。
 
+### `dynamic_domain_set`
+
+远程拉取 AdGuard DNS 过滤规则，并使用 AdGuard 官方匹配引擎（`github.com/AdguardTeam/urlfilter`）提供域名集合，可直接被 `qname`/`cname` 以 `$tag` 或 `domain_sets` 引用。
+
+```yaml
+- tag: dynamic_ads
+  type: dynamic_domain_set
+  args:
+    files:                      # 必填，至少一个 http/https URL
+      - https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt
+    update_interval: 86400      # 可选，秒。0（默认）仅启动时加载；>0 定时刷新，范围 [60, 315360000]
+    timeout: 30                 # 可选，单次下载超时秒数，默认 30，范围 [1, 300]
+```
+
+在 `sequence` 中引用：
+
+```yaml
+- matches:
+    - "qname $dynamic_ads"
+  exec: reject 3
+```
+
+- **启动加载**：初始化时同步下载所有 `files`。任一 URL 请求失败、返回非 200 状态、响应超过 16 MiB、响应内容以 `<` 开头（疑似 HTML 错误页）或未解析出任何可用于 DNS 主机名匹配的规则时，初始化失败，服务不会带着空集合启动。
+- **定时刷新**：`update_interval > 0` 时在后台按间隔刷新；同一时间只运行一轮刷新。支持 `ETag`/`Last-Modified` 条件请求，收到 `304` 时保留原规则且不重建引擎。单个 URL 刷新失败时保留该 URL 上次成功的内容，其余健康 URL 正常更新并原子切换快照；全部 URL 都无有效更新时保持当前快照。失败不会覆盖旧数据，详情见日志与指标。
+- **匹配语义**：匹配结果是 AdGuard DNS 引擎的拦截判定，而不是“域名是否出现在文本中”。规则由 urlfilter 原生解析和匹配，支持 `||example.com^`、裸域名（仅精确匹配自身）、hosts 格式、`@@` 例外、`$important` 优先级、`$badfilter`、`$denyallow`、正则、通配符与注释等 AdGuard DNS 规则语法。命中非白名单基础规则或 hosts 规则时视为匹配；仅命中 `@@` 例外规则，或仅命中 `$dnsrewrite` 等重写规则时不视为匹配。
+- **元数据限制**：域名匹配只提供规范化后的主机名（转小写并去掉末尾 `.`，DNS 报文已为 punycode 形式），无法提供查询类型、客户端 IP/标签或响应信息，因此 `$dnstype`、`$client`、`$ctag`、`$respgeo` 等修饰符按空请求元数据求值（例如 `$dnstype=AAAA` 不命中，`$dnstype=~AAAA` 命中）。需要在特定查询类型或客户端下生效的规则，请在 `sequence` 中结合 `qtype`、`client_ip` 等匹配器分流。
+- **网络与资源限制**：单个响应体上限 16 MiB（流式读取，超限即失败）；最多跟随 5 次重定向，仅允许 `http`/`https`，禁止 `https` 降级到 `http`；每个 URL 独立超时并可在关闭时取消。日志和错误信息只包含来源序号与主机名，不输出完整 URL（避免泄露 query 中的 token）。
+- **指标**（前缀 `mosdns_neo_dynamic_domain_set_`，标签 `tag`）：`refresh_total`、`refresh_err_total`、`last_success_timestamp_seconds`、`rules_current`；按配置顺序的 `source` 细分 `source_rules_current`、`source_fetch_err_total`、`source_last_success_timestamp_seconds`。`refresh_err_total` 统计存在任一来源失败或构建失败的刷新轮次，`last_success_timestamp_seconds` 仅在所有来源均成功的刷新后更新。
+
 ### `ip_set`
 
 ```yaml

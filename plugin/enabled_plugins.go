@@ -23,6 +23,7 @@ package plugin
 import (
 	// data provider
 	_ "github.com/tangge233/mosdns-neo/plugin/data_provider/domain_set"
+	_ "github.com/tangge233/mosdns-neo/plugin/data_provider/dynamic_domain_set"
 	_ "github.com/tangge233/mosdns-neo/plugin/data_provider/ip_set"
 
 	// matcher
